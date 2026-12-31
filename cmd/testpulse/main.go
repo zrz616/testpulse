@@ -11,6 +11,7 @@ import (
 
 	"github.com/zrz616/testpulse/internal/api"
 	"github.com/zrz616/testpulse/internal/config"
+	"github.com/zrz616/testpulse/internal/scheduler"
 	"github.com/zrz616/testpulse/internal/service"
 	"github.com/zrz616/testpulse/internal/store"
 	"github.com/zrz616/testpulse/internal/webui"
@@ -36,6 +37,11 @@ func main() {
 
 	orch := service.NewOrchestrator(cfg, st)
 	srv := api.NewServer(st, orch, webui.Handler())
+
+	schedCtx, schedCancel := context.WithCancel(context.Background())
+	defer schedCancel()
+	sched := scheduler.New(st, orch)
+	go sched.Start(schedCtx)
 
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,

@@ -217,6 +217,89 @@ func TestManualQAFeedbackDefectAndVerdictPublish(t *testing.T) {
 	}
 }
 
+func TestAPIKeyAuthAndWebhookDispatch(t *testing.T) {
+	st := store.NewMemoryStore()
+	cfg := config.Config{
+		ExecutorMode:  "native",
+		APIKey:        "secret-api-key",
+		WebhookSecret: "wh-secret",
+	}
+	orch := service.NewOrchestrator(cfg, st)
+	srv := NewServer(st, orch, nil)
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// 1. Health endpoint must remain public even when APIKey is enabled
+	hResp, err := http.Get(ts.URL + "/api/v1/health")
+	if err != nil || hResp.StatusCode != http.StatusOK {
+		t.Fatalf("health should be 200 without auth, got err=%v resp=%v", err, hResp)
+	}
+	hResp.Body.Close()
+
+	// 2. Protected endpoint rejects missing key and accepts Bearer key
+	unauthResp, _ := http.Get(ts.URL + "/api/v1/projects")
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without API key, got %d", unauthResp.StatusCode)
+	}
+	unauthResp.Body.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/projects", nil)
+	req.Header.Set("Authorization", "Bearer secret-api-key")
+	authResp, _ := http.DefaultClient.Do(req)
+	if authResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with valid Bearer key, got %d", authResp.StatusCode)
+	}
+	authResp.Body.Close()
+
+	// 3. GitLab Webhook validates X-Gitlab-Token and dispatches tagged suite
+	proj, _ := st.CreateProject(req.Context(), domain.Project{
+		Name:    "ci-test",
+		SCMType: domain.SCMGitLab,
+		RepoURL: "https://gitlab.example.com/vincent/ci-test",
+	})
+	_, _ = st.UpsertAutomatedCase(req.Context(), domain.TestCase{
+		ProjectID:  proj.ID,
+		Title:      "PR Smoke",
+		Kind:       "automated",
+		SourcePath: "tests/api/smoke",
+		SuiteID:    "smoke-api",
+		Tags:       []string{"pr"},
+	})
+
+	whPayload := `{"object_kind":"merge_request","project":{"path_with_namespace":"vincent/ci-test"},"object_attributes":{"action":"open","iid":7,"source_branch":"feat/demo","last_commit":{"id":"abc1234"}}}`
+	badWhReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/webhooks/gitlab", strings.NewReader(whPayload))
+	badWhReq.Header.Set("X-Gitlab-Token", "wrong")
+	badWhResp, _ := http.DefaultClient.Do(badWhReq)
+	if badWhResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong gitlab webhook token, got %d", badWhResp.StatusCode)
+	}
+	badWhResp.Body.Close()
+
+	okWhReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/webhooks/gitlab", strings.NewReader(whPayload))
+	okWhReq.Header.Set("X-Gitlab-Token", "wh-secret")
+	okWhResp, err := http.DefaultClient.Do(okWhReq)
+	if err != nil || okWhResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for valid gitlab webhook, got err=%v resp=%v", err, okWhResp)
+	}
+	var whOut struct {
+		TriggeredRuns []domain.TestRun `json:"triggered_runs"`
+	}
+	_ = json.NewDecoder(okWhResp.Body).Decode(&whOut)
+	okWhResp.Body.Close()
+	if len(whOut.TriggeredRuns) != 1 || whOut.TriggeredRuns[0].PRNumber != 7 {
+		t.Fatalf("expected 1 webhook run for MR #7, got %+v", whOut.TriggeredRuns)
+	}
+
+	// 4. Cancel the triggered run cleanly
+	cancelReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/runs/"+whOut.TriggeredRuns[0].ID+"/cancel", nil)
+	cancelReq.Header.Set("Authorization", "Bearer secret-api-key")
+	cancelResp, err := http.DefaultClient.Do(cancelReq)
+	if err != nil || cancelResp.StatusCode != http.StatusOK {
+		t.Fatalf("cancel run failed: err=%v resp=%v", err, cancelResp)
+	}
+	cancelResp.Body.Close()
+}
+
 func postJSON(t *testing.T, url string, body any, wantStatus int, dst any) {
 	t.Helper()
 	var raw []byte

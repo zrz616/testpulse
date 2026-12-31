@@ -191,3 +191,26 @@ export interface DashboardStats {
   recent_runs: TestRun[];
   recent_defects_count: number;
 }
+
+export interface Schedule {
+  id: string;
+  project_id: string;
+  environment_id?: string;
+  name: string;
+  suite_id: string;
+  git_ref: string;
+  interval_mins: number;
+  enabled: boolean;
+  last_run_at?: string;
+  next_run_at: string;
+}
+
+export interface PerfBaseline {
+  id: string;
+  project_id: string;
+  suite_id: string;
+  run_id: string;
+  git_tag: string;
+  metrics: PerfMetrics;
+  created_at: string;
+}

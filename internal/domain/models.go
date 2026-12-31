@@ -232,6 +232,21 @@ type DefectLink struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+type Schedule struct {
+	ID            string     `json:"id"`
+	ProjectID     string     `json:"project_id"`
+	EnvironmentID string     `json:"environment_id,omitempty"`
+	Name          string     `json:"name"`
+	SuiteID       string     `json:"suite_id"`
+	GitRef        string     `json:"git_ref"`
+	IntervalMins  int        `json:"interval_mins"`
+	Enabled       bool       `json:"enabled"`
+	LastRunAt     *time.Time `json:"last_run_at,omitempty"`
+	NextRunAt     time.Time  `json:"next_run_at"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
 type DashboardStats struct {
 	ProjectCount     int        `json:"project_count"`
 	TestCaseCount    int        `json:"test_case_count"`

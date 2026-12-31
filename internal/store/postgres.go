@@ -694,6 +694,94 @@ func (s *PostgresStore) CreateDefectLink(ctx context.Context, link domain.Defect
 	return link, mapPGError(err)
 }
 
+func (s *PostgresStore) CreateSchedule(ctx context.Context, sch domain.Schedule) (domain.Schedule, error) {
+	if sch.ID == "" {
+		sch.ID = uuid.NewString()
+	}
+	if sch.GitRef == "" {
+		sch.GitRef = "main"
+	}
+	if sch.IntervalMins <= 0 {
+		sch.IntervalMins = 60
+	}
+	if sch.NextRunAt.IsZero() {
+		sch.NextRunAt = time.Now().UTC().Add(time.Duration(sch.IntervalMins) * time.Minute)
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO schedules (id, project_id, environment_id, name, suite_id, git_ref, interval_mins, enabled, last_run_at, next_run_at)
+		VALUES ($1,$2,NULLIF($3,'')::uuid,$4,$5,$6,$7,$8,$9,$10)
+		RETURNING created_at, updated_at
+	`, sch.ID, sch.ProjectID, sch.EnvironmentID, sch.Name, sch.SuiteID, sch.GitRef, sch.IntervalMins, sch.Enabled, sch.LastRunAt, sch.NextRunAt).
+		Scan(&sch.CreatedAt, &sch.UpdatedAt)
+	return sch, mapPGError(err)
+}
+
+func (s *PostgresStore) ListSchedules(ctx context.Context, projectID string) ([]domain.Schedule, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, project_id, COALESCE(environment_id::text,''), name, suite_id, git_ref, interval_mins, enabled, last_run_at, next_run_at, created_at, updated_at
+		FROM schedules
+		WHERE ($1 = '' OR project_id::text = $1)
+		ORDER BY created_at DESC
+	`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.Schedule, 0)
+	for rows.Next() {
+		var sc domain.Schedule
+		if err := rows.Scan(&sc.ID, &sc.ProjectID, &sc.EnvironmentID, &sc.Name, &sc.SuiteID, &sc.GitRef, &sc.IntervalMins, &sc.Enabled, &sc.LastRunAt, &sc.NextRunAt, &sc.CreatedAt, &sc.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, sc)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpdateSchedule(ctx context.Context, sch domain.Schedule) (domain.Schedule, error) {
+	err := s.pool.QueryRow(ctx, `
+		UPDATE schedules
+		SET environment_id=NULLIF($2,'')::uuid, name=$3, suite_id=$4, git_ref=$5, interval_mins=$6, enabled=$7, last_run_at=$8, next_run_at=$9, updated_at=NOW()
+		WHERE id=$1
+		RETURNING created_at, updated_at
+	`, sch.ID, sch.EnvironmentID, sch.Name, sch.SuiteID, sch.GitRef, sch.IntervalMins, sch.Enabled, sch.LastRunAt, sch.NextRunAt).
+		Scan(&sch.CreatedAt, &sch.UpdatedAt)
+	return sch, mapPGError(err)
+}
+
+func (s *PostgresStore) DeleteSchedule(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM schedules WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) ListDueSchedules(ctx context.Context) ([]domain.Schedule, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, project_id, COALESCE(environment_id::text,''), name, suite_id, git_ref, interval_mins, enabled, last_run_at, next_run_at, created_at, updated_at
+		FROM schedules
+		WHERE enabled = TRUE AND next_run_at <= NOW()
+		ORDER BY next_run_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.Schedule, 0)
+	for rows.Next() {
+		var sc domain.Schedule
+		if err := rows.Scan(&sc.ID, &sc.ProjectID, &sc.EnvironmentID, &sc.Name, &sc.SuiteID, &sc.GitRef, &sc.IntervalMins, &sc.Enabled, &sc.LastRunAt, &sc.NextRunAt, &sc.CreatedAt, &sc.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, sc)
+	}
+	return out, rows.Err()
+}
+
 func (s *PostgresStore) GetDashboardStats(ctx context.Context) (domain.DashboardStats, error) {
 	var stats domain.DashboardStats
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM projects`).Scan(&stats.ProjectCount)

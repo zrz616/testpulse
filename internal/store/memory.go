@@ -22,6 +22,7 @@ type MemoryStore struct {
 	runResults   map[string]domain.RunResult
 	baselines    map[string]domain.PerfBaseline // key: projectID + ":" + suiteID
 	defects      map[string]domain.DefectLink
+	schedules    map[string]domain.Schedule
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -35,6 +36,7 @@ func NewMemoryStore() *MemoryStore {
 		runResults:   make(map[string]domain.RunResult),
 		baselines:    make(map[string]domain.PerfBaseline),
 		defects:      make(map[string]domain.DefectLink),
+		schedules:    make(map[string]domain.Schedule),
 	}
 }
 
@@ -553,6 +555,77 @@ func (s *MemoryStore) CreateDefectLink(_ context.Context, link domain.DefectLink
 	link.CreatedAt = time.Now().UTC()
 	s.defects[link.ID] = link
 	return link, nil
+}
+
+func (s *MemoryStore) CreateSchedule(_ context.Context, sch domain.Schedule) (domain.Schedule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	if sch.ID == "" {
+		sch.ID = uuid.NewString()
+	}
+	if sch.GitRef == "" {
+		sch.GitRef = "main"
+	}
+	if sch.IntervalMins <= 0 {
+		sch.IntervalMins = 60
+	}
+	if sch.NextRunAt.IsZero() {
+		sch.NextRunAt = now.Add(time.Duration(sch.IntervalMins) * time.Minute)
+	}
+	sch.CreatedAt = now
+	sch.UpdatedAt = now
+	s.schedules[sch.ID] = sch
+	return sch, nil
+}
+
+func (s *MemoryStore) ListSchedules(_ context.Context, projectID string) ([]domain.Schedule, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]domain.Schedule, 0)
+	for _, sc := range s.schedules {
+		if projectID == "" || sc.ProjectID == projectID {
+			out = append(out, sc)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (s *MemoryStore) UpdateSchedule(_ context.Context, sch domain.Schedule) (domain.Schedule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.schedules[sch.ID]
+	if !ok {
+		return domain.Schedule{}, ErrNotFound
+	}
+	sch.CreatedAt = cur.CreatedAt
+	sch.UpdatedAt = time.Now().UTC()
+	s.schedules[sch.ID] = sch
+	return sch, nil
+}
+
+func (s *MemoryStore) DeleteSchedule(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.schedules[id]; !ok {
+		return ErrNotFound
+	}
+	delete(s.schedules, id)
+	return nil
+}
+
+func (s *MemoryStore) ListDueSchedules(_ context.Context) ([]domain.Schedule, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := time.Now().UTC()
+	out := make([]domain.Schedule, 0)
+	for _, sc := range s.schedules {
+		if sc.Enabled && !sc.NextRunAt.After(now) {
+			out = append(out, sc)
+		}
+	}
+	return out, nil
 }
 
 func (s *MemoryStore) GetDashboardStats(_ context.Context) (domain.DashboardStats, error) {

@@ -3,10 +3,12 @@ import type {
   DefectLink,
   Environment,
   ManualStatus,
+  PerfBaseline,
   PlanItem,
   Project,
   PublishPlanResponse,
   RunResult,
+  Schedule,
   TestCase,
   TestPlan,
   TestRun,
@@ -53,6 +55,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  deleteEnvironment: (envId: string) =>
+    request<void>(`/api/v1/environments/${envId}`, { method: 'DELETE' }),
 
   listCases: (projectId: string) =>
     request<TestCase[]>(`/api/v1/projects/${projectId}/cases`),
@@ -61,6 +65,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  deleteCase: (caseId: string) =>
+    request<void>(`/api/v1/cases/${caseId}`, { method: 'DELETE' }),
 
   listPlans: (projectId: string) =>
     request<TestPlan[]>(`/api/v1/projects/${projectId}/plans`),
@@ -122,6 +128,10 @@ export const api = {
     request<TestRun>('/api/v1/runs', { method: 'POST', body: JSON.stringify(body) }),
   getRunDetail: (runId: string) =>
     request<{ run: TestRun; results: RunResult[] }>(`/api/v1/runs/${runId}`),
+  cancelRun: (runId: string) =>
+    request<TestRun>(`/api/v1/runs/${runId}/cancel`, { method: 'POST' }),
+  listBaselines: (projectId: string) =>
+    request<PerfBaseline[]>(`/api/v1/projects/${projectId}/baselines`),
   promoteBaseline: (runId: string, gitTag = '') =>
     request<unknown>(`/api/v1/runs/${runId}/baseline`, {
       method: 'POST',
@@ -132,4 +142,27 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ title }),
     }),
+  ingestJUnit: async (projectId: string, suiteId: string, gitRef: string, xmlText: string) => {
+    const res = await fetch(
+      `/api/v1/projects/${projectId}/junit?suite_id=${encodeURIComponent(suiteId)}&git_ref=${encodeURIComponent(gitRef)}`,
+      { method: 'POST', headers: { 'Content-Type': 'application/xml' }, body: xmlText },
+    );
+    if (!res.ok) throw new Error(await res.text());
+    return (await res.json()) as TestRun;
+  },
+
+  listSchedules: (projectId: string) =>
+    request<Schedule[]>(`/api/v1/projects/${projectId}/schedules`),
+  createSchedule: (projectId: string, body: Partial<Schedule>) =>
+    request<Schedule>(`/api/v1/projects/${projectId}/schedules`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateSchedule: (id: string, body: { enabled?: boolean; interval_mins?: number; name?: string }) =>
+    request<Schedule>(`/api/v1/schedules/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteSchedule: (id: string) =>
+    request<void>(`/api/v1/schedules/${id}`, { method: 'DELETE' }),
 };
