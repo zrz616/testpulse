@@ -1,0 +1,21 @@
+version: 1
+suites:
+  - id: smoke-api
+    name: API Smoke Suite
+    type: hurl
+    path: tests/api/smoke
+    tags: [pr, postsync, smoke]
+    timeout: 60s
+
+  - id: perf-smoke
+    name: k6 Smoke Load Test
+    type: k6
+    script: tests/perf/smoke_load.js
+    tags: [release, manual]
+    timeout: 3m
+    defaults:
+      vus: 10
+      duration: 30s
+    thresholds:
+      p95_regression_pct: 20
+      max_error_rate: 0.01

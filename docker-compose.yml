@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: testpulse
+      POSTGRES_USER: testpulse
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-testpulse_dev}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U testpulse"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  testpulse:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TESTPULSE_ADDR: ":8080"
+      TESTPULSE_DATABASE_URL: "postgres://testpulse:${POSTGRES_PASSWORD:-testpulse_dev}@postgres:5432/testpulse?sslmode=disable"
+      TESTPULSE_EXECUTOR: "local"
+      TESTPULSE_PUBLIC_URL: "${TESTPULSE_PUBLIC_URL:-http://localhost:8080}"
+      GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
+      GITLAB_TOKEN: "${GITLAB_TOKEN:-}"
+      FEISHU_WEBHOOK_URL: "${FEISHU_WEBHOOK_URL:-}"
+    ports:
+      - "8080:8080"
+
+volumes:
+  pgdata:

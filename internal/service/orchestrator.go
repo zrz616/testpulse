@@ -1,0 +1,524 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/zrz616/testpulse/internal/config"
+	"github.com/zrz616/testpulse/internal/domain"
+	"github.com/zrz616/testpulse/internal/notify"
+	"github.com/zrz616/testpulse/internal/runner"
+	"github.com/zrz616/testpulse/internal/scm"
+	"github.com/zrz616/testpulse/internal/store"
+)
+
+// LogHub fans out real-time execution logs to SSE subscribers.
+type LogHub struct {
+	mu   sync.RWMutex
+	subs map[string]map[chan string]struct{}
+}
+
+func NewLogHub() *LogHub {
+	return &LogHub{subs: make(map[string]map[chan string]struct{})}
+}
+
+func (h *LogHub) Subscribe(runID string) (chan string, func()) {
+	ch := make(chan string, 128)
+	h.mu.Lock()
+	if h.subs[runID] == nil {
+		h.subs[runID] = make(map[chan string]struct{})
+	}
+	h.subs[runID][ch] = struct{}{}
+	h.mu.Unlock()
+	return ch, func() {
+		h.mu.Lock()
+		delete(h.subs[runID], ch)
+		if len(h.subs[runID]) == 0 {
+			delete(h.subs, runID)
+		}
+		h.mu.Unlock()
+		close(ch)
+	}
+}
+
+func (h *LogHub) Publish(runID, line string) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for ch := range h.subs[runID] {
+		select {
+		case ch <- line:
+		default:
+		}
+	}
+}
+
+type TriggerRunRequest struct {
+	ProjectID     string            `json:"project_id"`
+	PlanID        string            `json:"plan_id,omitempty"`
+	EnvironmentID string            `json:"environment_id,omitempty"`
+	SuiteID       string            `json:"suite_id"`
+	TriggerSource string            `json:"trigger_source,omitempty"`
+	GitRef        string            `json:"git_ref,omitempty"`
+	CommitSHA     string            `json:"commit_sha,omitempty"`
+	PRNumber      int               `json:"pr_number,omitempty"`
+	TargetBaseURL string            `json:"target_base_url,omitempty"`
+	Variables     map[string]string `json:"variables,omitempty"`
+	VUsOverride   int               `json:"vus,omitempty"`
+	DurOverride   string            `json:"duration,omitempty"`
+	Sync          bool              `json:"sync,omitempty"`
+}
+
+// Orchestrator coordinates SCM checkout, manifest resolution, runner execution, and callbacks.
+type Orchestrator struct {
+	Cfg      config.Config
+	Store    store.Store
+	SCM      scm.Factory
+	Feishu   *notify.FeishuNotifier
+	Runners  map[domain.RunnerType]runner.Runner
+	LogHub   *LogHub
+}
+
+func NewOrchestrator(cfg config.Config, st store.Store) *Orchestrator {
+	hurlRunner := runner.NewHurlRunner()
+	k6Runner := runner.NewK6Runner()
+	return &Orchestrator{
+		Cfg:   cfg,
+		Store: st,
+		SCM: scm.Factory{
+			GitHubToken: cfg.GitHubToken,
+			GitLabToken: cfg.GitLabToken,
+		},
+		Feishu: notify.NewFeishuNotifier(),
+		Runners: map[domain.RunnerType]runner.Runner{
+			domain.RunnerHurl: hurlRunner,
+			domain.RunnerHTTP: hurlRunner,
+			domain.RunnerK6:   k6Runner,
+		},
+		LogHub: NewLogHub(),
+	}
+}
+
+// SyncManifest fetches .testops.yaml from the project's repository and upserts automated test cases.
+func (o *Orchestrator) SyncManifest(ctx context.Context, projectID, ref string) (*domain.Manifest, int, error) {
+	project, err := o.Store.GetProject(ctx, projectID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if ref == "" {
+		ref = project.DefaultBranch
+	}
+	provider, err := o.SCM.ForProject(project)
+	if err != nil {
+		return nil, 0, err
+	}
+	raw, err := provider.FetchFile(ctx, ref, ".testops.yaml")
+	if err != nil {
+		return nil, 0, fmt.Errorf("fetch .testops.yaml: %w", err)
+	}
+	manifest, err := domain.ParseManifest(raw)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	synced := 0
+	for _, suite := range manifest.Suites {
+		src := suite.Path
+		if src == "" {
+			src = suite.Script
+		}
+		_, err := o.Store.UpsertAutomatedCase(ctx, domain.TestCase{
+			ProjectID:  project.ID,
+			ModulePath: string(suite.Type),
+			Title:      suite.Name,
+			Kind:       "automated",
+			SourcePath: src,
+			SuiteID:    suite.ID,
+			Priority:   "P1",
+			Tags:       suite.Tags,
+		})
+		if err == nil {
+			synced++
+		}
+	}
+	return manifest, synced, nil
+}
+
+// TriggerRun creates a TestRun record and launches execution (sync or async).
+func (o *Orchestrator) TriggerRun(ctx context.Context, req TriggerRunRequest) (domain.TestRun, error) {
+	project, err := o.Store.GetProject(ctx, req.ProjectID)
+	if err != nil {
+		return domain.TestRun{}, err
+	}
+	if req.GitRef == "" {
+		req.GitRef = project.DefaultBranch
+	}
+	if req.TriggerSource == "" {
+		req.TriggerSource = "manual"
+	}
+
+	vars := map[string]string{}
+	baseURL := req.TargetBaseURL
+	if req.EnvironmentID != "" {
+		env, err := o.Store.GetEnvironment(ctx, req.EnvironmentID)
+		if err != nil {
+			return domain.TestRun{}, fmt.Errorf("load environment: %w", err)
+		}
+		for k, v := range env.Variables {
+			vars[k] = v
+		}
+		if baseURL == "" {
+			baseURL = env.BaseURL
+		}
+	}
+	for k, v := range req.Variables {
+		vars[k] = v
+	}
+
+	// Determine runner type early from manifest when reachable; default to hurl.
+	runnerType := domain.RunnerHurl
+	if provider, pErr := o.SCM.ForProject(project); pErr == nil {
+		if raw, fErr := provider.FetchFile(ctx, req.GitRef, ".testops.yaml"); fErr == nil {
+			if m, mErr := domain.ParseManifest(raw); mErr == nil {
+				if suite, ok := m.FindSuite(req.SuiteID); ok {
+					runnerType = suite.Type
+				}
+			}
+		}
+	}
+
+	run, err := o.Store.CreateTestRun(ctx, domain.TestRun{
+		ProjectID:     project.ID,
+		PlanID:        req.PlanID,
+		EnvironmentID: req.EnvironmentID,
+		SuiteID:       req.SuiteID,
+		RunnerType:    runnerType,
+		TriggerSource: req.TriggerSource,
+		GitRef:        req.GitRef,
+		CommitSHA:     req.CommitSHA,
+		PRNumber:      req.PRNumber,
+		TargetBaseURL: baseURL,
+		Status:        domain.RunQueued,
+	})
+	if err != nil {
+		return domain.TestRun{}, err
+	}
+
+	if req.Sync {
+		o.executeRun(ctx, project, run, vars, req.VUsOverride, req.DurOverride)
+		return o.Store.GetTestRun(ctx, run.ID)
+	}
+
+	go o.executeRun(context.Background(), project, run, vars, req.VUsOverride, req.DurOverride)
+	return run, nil
+}
+
+func (o *Orchestrator) executeRun(ctx context.Context, project domain.Project, run domain.TestRun, vars map[string]string, vusOverride int, durOverride string) {
+	now := time.Now().UTC()
+	run.Status = domain.RunRunning
+	run.StartedAt = &now
+	_ = o.Store.UpdateTestRun(ctx, run)
+
+	var logBuilder strings.Builder
+	logf := func(line string) {
+		ts := time.Now().Format("15:04:05")
+		entry := fmt.Sprintf("[%s] %s", ts, line)
+		logBuilder.WriteString(entry + "\n")
+		o.LogHub.Publish(run.ID, entry)
+	}
+
+	reportURL := fmt.Sprintf("%s/#/runs/%s", o.Cfg.PublicURL, run.ID)
+	provider, _ := o.SCM.ForProject(project)
+	if provider != nil && run.CommitSHA != "" {
+		_ = provider.UpdateCommitStatus(ctx, scm.CommitStatusInput{
+			SHA:         run.CommitSHA,
+			State:       scm.StatusPending,
+			Context:     "testpulse/" + run.SuiteID,
+			Description: "TestPulse suite running...",
+			TargetURL:   reportURL,
+		})
+	}
+
+	failRun := func(err error) {
+		fin := time.Now().UTC()
+		run.Status = domain.RunError
+		run.FinishedAt = &fin
+		logf("ERROR: " + err.Error())
+		run.Logs = logBuilder.String()
+		_ = o.Store.UpdateTestRun(ctx, run)
+		o.postCallbacks(ctx, provider, project, run, reportURL)
+	}
+
+	workDir, cleanup, err := o.prepareWorkspace(ctx, project, run.GitRef)
+	if err != nil {
+		failRun(err)
+		return
+	}
+	defer cleanup()
+
+	manifestBytes, err := os.ReadFile(filepath.Join(workDir, ".testops.yaml"))
+	if err != nil {
+		failRun(fmt.Errorf("read .testops.yaml: %w", err))
+		return
+	}
+	manifest, err := domain.ParseManifest(manifestBytes)
+	if err != nil {
+		failRun(err)
+		return
+	}
+	suite, ok := manifest.FindSuite(run.SuiteID)
+	if !ok {
+		failRun(fmt.Errorf("suite %q not found in .testops.yaml", run.SuiteID))
+		return
+	}
+	run.RunnerType = suite.Type
+
+	rImpl, ok := o.Runners[suite.Type]
+	if !ok {
+		failRun(fmt.Errorf("no runner registered for type %q", suite.Type))
+		return
+	}
+
+	execOut, err := rImpl.Execute(ctx, runner.ExecutionRequest{
+		RunID:         run.ID,
+		WorkspaceDir:  workDir,
+		Suite:         *suite,
+		TargetBaseURL: run.TargetBaseURL,
+		Variables:     vars,
+		VUsOverride:   vusOverride,
+		DurOverride:   durOverride,
+		ExecutorMode:  o.Cfg.ExecutorMode,
+		LogFunc:       logf,
+	})
+	if err != nil {
+		failRun(err)
+		return
+	}
+
+	// Compare k6 metrics against saved performance baseline if one exists
+	passed := execOut.Passed
+	if suite.Type == domain.RunnerK6 && execOut.Summary.Perf != nil {
+		if base, bErr := o.Store.GetPerfBaseline(ctx, project.ID, suite.ID); bErr == nil {
+			diff := runner.ComparePerfBaseline(*execOut.Summary.Perf, base, suite.Thresholds)
+			execOut.Summary.BaselineDiff = &diff
+			if diff.Regressed {
+				passed = false
+				logf("BASELINE REGRESSION: " + diff.Reason)
+			}
+		}
+	}
+
+	if err := o.Store.SaveRunResults(ctx, run.ID, execOut.Results); err != nil {
+		logf("warn: save results failed: " + err.Error())
+	}
+
+	fin := time.Now().UTC()
+	run.FinishedAt = &fin
+	run.Summary = execOut.Summary
+	run.Logs = logBuilder.String()
+	if passed {
+		run.Status = domain.RunPassed
+	} else {
+		run.Status = domain.RunFailed
+	}
+	_ = o.Store.UpdateTestRun(ctx, run)
+	o.postCallbacks(ctx, provider, project, run, reportURL)
+}
+
+func (o *Orchestrator) postCallbacks(ctx context.Context, provider scm.Provider, project domain.Project, run domain.TestRun, reportURL string) {
+	if provider != nil {
+		if run.CommitSHA != "" {
+			st := scm.StatusSuccess
+			desc := fmt.Sprintf("Passed %d/%d (%.1f%%)", run.Summary.Passed, run.Summary.Total, run.Summary.PassRate)
+			if run.Status != domain.RunPassed {
+				st = scm.StatusFailure
+				desc = fmt.Sprintf("Failed %d/%d — see report", run.Summary.Failed, run.Summary.Total)
+			}
+			_ = provider.UpdateCommitStatus(ctx, scm.CommitStatusInput{
+				SHA:         run.CommitSHA,
+				State:       st,
+				Context:     "testpulse/" + run.SuiteID,
+				Description: desc,
+				TargetURL:   reportURL,
+			})
+		}
+		if run.PRNumber > 0 {
+			comment := formatPRComment(project, run, reportURL)
+			_ = provider.PostPRComment(ctx, run.PRNumber, comment)
+		}
+	}
+
+	webhook := project.FeishuWebhookURL
+	if webhook == "" {
+		webhook = o.Cfg.FeishuWebhookURL
+	}
+	if webhook != "" {
+		_ = o.Feishu.SendRunCard(ctx, webhook, project, run, reportURL)
+	}
+}
+
+func formatPRComment(project domain.Project, run domain.TestRun, reportURL string) string {
+	badge := "✅ PASSED"
+	if run.Status != domain.RunPassed {
+		badge = "❌ FAILED"
+	}
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("### %s — TestPulse (`%s` / `%s`)\n\n", badge, project.Name, run.SuiteID))
+	b.WriteString(fmt.Sprintf("| Metric | Value |\n| :--- | :--- |\n"))
+	b.WriteString(fmt.Sprintf("| **Target** | `%s` |\n", run.TargetBaseURL))
+	b.WriteString(fmt.Sprintf("| **Runner** | `%s` |\n", run.RunnerType))
+	b.WriteString(fmt.Sprintf("| **Cases** | %d passed / %d failed / %d total (%.1f%%) |\n", run.Summary.Passed, run.Summary.Failed, run.Summary.Total, run.Summary.PassRate))
+	b.WriteString(fmt.Sprintf("| **Duration** | %dms |\n", run.Summary.DurationMs))
+	if run.Summary.Perf != nil {
+		p := run.Summary.Perf
+		b.WriteString(fmt.Sprintf("| **k6 Perf** | P95 `%.1fms` · RPS `%.1f` · Error `%.2f%%` |\n", p.P95Ms, p.RPS, p.ErrorRate*100))
+	}
+	if reportURL != "" {
+		b.WriteString(fmt.Sprintf("\n[查看完整测试报告 & 一键复现快照](%s)\n", reportURL))
+	}
+	return b.String()
+}
+
+func (o *Orchestrator) prepareWorkspace(ctx context.Context, project domain.Project, ref string) (string, func(), error) {
+	if project.SCMType == domain.SCMLocal {
+		return project.RepoURL, func() {}, nil
+	}
+	tmpDir, err := os.MkdirTemp("", "testpulse-repo-*")
+	if err != nil {
+		return "", func() {}, err
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+
+	cloneURL := project.RepoURL
+	token := o.Cfg.GitHubToken
+	user := "x-access-token"
+	if project.SCMType == domain.SCMGitLab {
+		token = o.Cfg.GitLabToken
+		user = "oauth2"
+	}
+	if project.SCMCredentialRef != "" {
+		if v := os.Getenv(project.SCMCredentialRef); v != "" {
+			token = v
+		}
+	}
+	if token != "" && strings.HasPrefix(cloneURL, "https://") {
+		cloneURL = strings.Replace(cloneURL, "https://", fmt.Sprintf("https://%s:%s@", user, token), 1)
+	}
+
+	args := []string{"clone", "--depth", "1"}
+	if ref != "" {
+		args = append(args, "--branch", ref)
+	}
+	args = append(args, cloneURL, tmpDir)
+	cmd := exec.CommandContext(ctx, "git", args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		cleanup()
+		return "", func() {}, fmt.Errorf("git clone %s (ref=%s): %v: %s", project.RepoURL, ref, err, string(out))
+	}
+	return tmpDir, cleanup, nil
+}
+
+// CreateDefectFromResult opens a GitHub/GitLab Issue for a failed test result and links it.
+func (o *Orchestrator) CreateDefectFromResult(ctx context.Context, resultID string, customTitle string) (domain.DefectLink, error) {
+	res, err := o.Store.GetRunResult(ctx, resultID)
+	if err != nil {
+		return domain.DefectLink{}, err
+	}
+	run, err := o.Store.GetTestRun(ctx, res.RunID)
+	if err != nil {
+		return domain.DefectLink{}, err
+	}
+	project, err := o.Store.GetProject(ctx, run.ProjectID)
+	if err != nil {
+		return domain.DefectLink{}, err
+	}
+	provider, err := o.SCM.ForProject(project)
+	if err != nil {
+		return domain.DefectLink{}, err
+	}
+	title := strings.TrimSpace(customTitle)
+	if title == "" {
+		title = fmt.Sprintf("[TestPulse] %s failed in %s (%s)", res.Name, run.SuiteID, run.GitRef)
+	}
+	var body strings.Builder
+	body.WriteString(fmt.Sprintf("**Run ID**: `%s`\n**Suite**: `%s`\n**Ref / SHA**: `%s` (`%s`)\n**Target URL**: %s\n\n",
+		run.ID, run.SuiteID, run.GitRef, run.CommitSHA, run.TargetBaseURL))
+	if res.Detail.ErrorMessage != "" {
+		body.WriteString(fmt.Sprintf("### Error\n```\n%s\n```\n\n", res.Detail.ErrorMessage))
+	}
+	if res.Detail.HTTP != nil {
+		body.WriteString(fmt.Sprintf("### HTTP Snapshot\n- **Request**: `%s %s`\n- **Status**: `%d`\n", res.Detail.HTTP.Method, res.Detail.HTTP.URL, res.Detail.HTTP.StatusCode))
+		if res.Detail.HTTP.CurlCommand != "" {
+			body.WriteString(fmt.Sprintf("\n#### Repro (`curl`)\n```bash\n%s\n```\n", res.Detail.HTTP.CurlCommand))
+		}
+		if res.Detail.HTTP.ResponseBody != "" {
+			body.WriteString(fmt.Sprintf("\n#### Response Body\n```json\n%s\n```\n", res.Detail.HTTP.ResponseBody))
+		}
+	}
+
+	out, err := provider.CreateIssue(ctx, scm.IssueInput{
+		Title:  title,
+		Body:   body.String(),
+		Labels: []string{"bug", "testpulse"},
+	})
+	if err != nil {
+		return domain.DefectLink{}, err
+	}
+	return o.Store.CreateDefectLink(ctx, domain.DefectLink{
+		ResultID:    res.ID,
+		SCMType:     project.SCMType,
+		IssueNumber: out.Number,
+		IssueURL:    out.URL,
+		IssueState:  out.State,
+	})
+}
+
+// IngestJUnit saves an externally executed JUnit XML test report into TestPulse.
+func (o *Orchestrator) IngestJUnit(ctx context.Context, projectID, suiteID, gitRef, commitSHA, triggerSource string, rawXML []byte) (domain.TestRun, error) {
+	if _, err := o.Store.GetProject(ctx, projectID); err != nil {
+		return domain.TestRun{}, err
+	}
+	results, summary, err := runner.ParseJUnitXML(rawXML)
+	if err != nil {
+		return domain.TestRun{}, err
+	}
+	now := time.Now().UTC()
+	status := domain.RunPassed
+	if summary.Failed > 0 {
+		status = domain.RunFailed
+	}
+	if triggerSource == "" {
+		triggerSource = "cli"
+	}
+	if suiteID == "" {
+		suiteID = "unit-tests"
+	}
+	run, err := o.Store.CreateTestRun(ctx, domain.TestRun{
+		ProjectID:     projectID,
+		SuiteID:       suiteID,
+		RunnerType:    domain.RunnerJUnit,
+		TriggerSource: triggerSource,
+		GitRef:        gitRef,
+		CommitSHA:     commitSHA,
+		Status:        status,
+		Summary:       summary,
+		StartedAt:     &now,
+		FinishedAt:    &now,
+	})
+	if err != nil {
+		return domain.TestRun{}, err
+	}
+	if err := o.Store.SaveRunResults(ctx, run.ID, results); err != nil {
+		return run, err
+	}
+	return run, nil
+}
+
+// Ensure store.ErrNotFound stays importable/referenced cleanly.
+var _ = errors.Is

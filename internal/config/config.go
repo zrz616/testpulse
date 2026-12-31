@@ -1,0 +1,49 @@
+package config
+
+import (
+	"os"
+	"strings"
+)
+
+// Config holds runtime configuration for the TestPulse control plane.
+type Config struct {
+	Addr             string
+	DatabaseURL      string
+	ExecutorMode     string // "local", "docker", "k8s"
+	PublicURL        string
+	WorkspaceDir     string
+	GitHubToken      string
+	GitLabToken      string
+	FeishuWebhookURL string
+	NoProxyHosts     []string
+}
+
+// Load reads configuration from environment variables with sensible local defaults.
+func Load() Config {
+	noProxyRaw := os.Getenv("NO_PROXY")
+	var noProxy []string
+	for _, host := range strings.Split(noProxyRaw, ",") {
+		if h := strings.TrimSpace(host); h != "" {
+			noProxy = append(noProxy, h)
+		}
+	}
+
+	return Config{
+		Addr:             envOrDefault("TESTPULSE_ADDR", ":8080"),
+		DatabaseURL:      os.Getenv("TESTPULSE_DATABASE_URL"),
+		ExecutorMode:     envOrDefault("TESTPULSE_EXECUTOR", "local"),
+		PublicURL:        strings.TrimRight(envOrDefault("TESTPULSE_PUBLIC_URL", "http://localhost:8080"), "/"),
+		WorkspaceDir:     envOrDefault("TESTPULSE_WORKSPACE_DIR", "/tmp/testpulse-work"),
+		GitHubToken:      os.Getenv("GITHUB_TOKEN"),
+		GitLabToken:      os.Getenv("GITLAB_TOKEN"),
+		FeishuWebhookURL: os.Getenv("FEISHU_WEBHOOK_URL"),
+		NoProxyHosts:     noProxy,
+	}
+}
+
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
