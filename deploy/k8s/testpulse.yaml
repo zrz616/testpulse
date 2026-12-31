@@ -1,0 +1,155 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: testpulse
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: testpulse-pgdata
+  namespace: testpulse
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: testpulse-postgres
+  namespace: testpulse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: testpulse-postgres
+  template:
+    metadata:
+      labels:
+        app: testpulse-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports:
+            - containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: testpulse
+            - name: POSTGRES_USER
+              value: testpulse
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: postgres-password
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: pgdata
+          persistentVolumeClaim:
+            claimName: testpulse-pgdata
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: testpulse-postgres
+  namespace: testpulse
+spec:
+  selector:
+    app: testpulse-postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: testpulse
+  namespace: testpulse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: testpulse
+  template:
+    metadata:
+      labels:
+        app: testpulse
+    spec:
+      containers:
+        - name: testpulse
+          image: harbor.tapmaster.io/apps/testpulse:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          env:
+            - name: TESTPULSE_ADDR
+              value: ":8080"
+            - name: TESTPULSE_EXECUTOR
+              value: "local"
+            - name: TESTPULSE_PUBLIC_URL
+              value: "https://testpulse.tapmaster.io"
+            - name: NO_PROXY
+              value: "localhost,127.0.0.1,.svc,.cluster.local,gitlab.nuobida.co"
+            - name: TESTPULSE_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: database-url
+            - name: TESTPULSE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: api-key
+                  optional: true
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: github-token
+                  optional: true
+            - name: GITLAB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: gitlab-token
+                  optional: true
+            - name: FEISHU_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: feishu-webhook-url
+                  optional: true
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: testpulse
+  namespace: testpulse
+spec:
+  selector:
+    app: testpulse
+  ports:
+    - port: 80
+      targetPort: 8080

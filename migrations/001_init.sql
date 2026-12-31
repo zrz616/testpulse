@@ -132,3 +132,19 @@ CREATE INDEX IF NOT EXISTS idx_defect_links_plan_item ON defect_links(plan_item_
 ALTER TABLE test_plans ADD COLUMN IF NOT EXISTS pr_number INT NOT NULL DEFAULT 0;
 ALTER TABLE defect_links ALTER COLUMN result_id DROP NOT NULL;
 ALTER TABLE defect_links ADD COLUMN IF NOT EXISTS plan_item_id UUID REFERENCES plan_items(id) ON DELETE CASCADE;
+
+CREATE TABLE IF NOT EXISTS schedules (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    project_id      UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    environment_id  UUID REFERENCES environments(id) ON DELETE SET NULL,
+    name            TEXT NOT NULL,
+    suite_id        TEXT NOT NULL,
+    git_ref         TEXT NOT NULL DEFAULT 'main',
+    interval_mins   INT NOT NULL DEFAULT 60 CHECK (interval_mins >= 1),
+    enabled         BOOLEAN NOT NULL DEFAULT TRUE,
+    last_run_at     TIMESTAMPTZ,
+    next_run_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_schedules_project ON schedules(project_id);

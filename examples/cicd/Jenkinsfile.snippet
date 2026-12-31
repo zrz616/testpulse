@@ -1,0 +1,32 @@
+// Example Jenkinsfile stages for integrating TestPulse into Multibranch Pipelines (GitHub / GitLab)
+stage('Upload Unit Test Report (JUnit)') {
+    steps {
+        sh '''
+          testops-cli ingest-junit \
+            --server "${TESTPULSE_URL}" \
+            --project "${TESTPULSE_PROJECT_ID}" \
+            --suite "unit-tests" \
+            --ref "${BRANCH_NAME}" \
+            --sha "${GIT_COMMIT}" \
+            --file build/test-results/junit.xml
+        '''
+    }
+}
+
+stage('API Smoke via TestPulse') {
+    when { changeRequest() }
+    steps {
+        sh '''
+          testops-cli run \
+            --server "${TESTPULSE_URL}" \
+            --project "${TESTPULSE_PROJECT_ID}" \
+            --suite "smoke-api" \
+            --base-url "https://admin-video-pr-${CHANGE_ID}.tapmaster.io" \
+            --ref "${CHANGE_BRANCH}" \
+            --sha "${GIT_COMMIT}" \
+            --pr "${CHANGE_ID}" \
+            --source jenkins \
+            --wait
+        '''
+    }
+}

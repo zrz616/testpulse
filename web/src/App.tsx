@@ -4,6 +4,7 @@ import {
   Bug,
   CheckCircle2,
   ClipboardCheck,
+  Clock,
   Copy,
   FolderGit2,
   Gauge,
@@ -11,7 +12,10 @@ import {
   Plus,
   RefreshCw,
   Send,
+  StopCircle,
   Terminal,
+  Trash2,
+  Upload,
   XCircle,
 } from 'lucide-react';
 import { api } from './api';
@@ -19,17 +23,20 @@ import type {
   DashboardStats,
   Environment,
   ManualStatus,
+  ManualStep,
+  PerfBaseline,
   PlanItem,
   Project,
   PublishPlanResponse,
   RunResult,
+  Schedule,
   SCMType,
   TestCase,
   TestPlan,
   TestRun,
 } from './types';
 
-type Tab = 'dashboard' | 'projects' | 'runs' | 'cases';
+type Tab = 'dashboard' | 'projects' | 'runs' | 'cases' | 'schedules';
 
 function statusBadge(status: string) {
   const map: Record<string, string> = {
@@ -38,6 +45,7 @@ function statusBadge(status: string) {
     failed: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
     fail: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
     error: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
+    cancelled: 'bg-slate-500/20 text-slate-300 border-slate-500/40',
     running: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
     queued: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
     blocked: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
@@ -63,9 +71,12 @@ export default function App() {
   const [envs, setEnvs] = useState<Environment[]>([]);
   const [cases, setCases] = useState<TestCase[]>([]);
   const [plans, setPlans] = useState<TestPlan[]>([]);
+  const [schedules, setSchedules] = useState<Schedule[]>([]);
+  const [baselines, setBaselines] = useState<PerfBaseline[]>([]);
   const [runs, setRuns] = useState<TestRun[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string>('');
   const [runDetail, setRunDetail] = useState<{ run: TestRun; results: RunResult[] } | null>(null);
+  const [liveLogs, setLiveLogs] = useState<string[]>([]);
   const [selectedPlanId, setSelectedPlanId] = useState<string>('');
   const [planDetail, setPlanDetail] = useState<{ plan: TestPlan; items: PlanItem[] } | null>(null);
   const [toast, setToast] = useState<string>('');
@@ -91,6 +102,8 @@ export default function App() {
     module_path: 'core',
     title: '',
     priority: 'P1' as 'P0' | 'P1' | 'P2' | 'P3',
+    stepAction: '',
+    stepExpected: '',
   });
   const [newPlanName, setNewPlanName] = useState('');
   const [newPlanPR, setNewPlanPR] = useState('');
@@ -104,11 +117,23 @@ export default function App() {
     notify_feishu: true,
   });
   const [publishResult, setPublishResult] = useState<PublishPlanResponse | null>(null);
+  const [newSchedule, setNewSchedule] = useState({
+    name: '夜间接口回归',
+    suite_id: 'smoke-api',
+    environment_id: '',
+    git_ref: 'main',
+    interval_mins: '1440',
+  });
 
   const notify = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(''), 3500);
   };
+
+  const automatedSuites = Array.from(
+    new Set(cases.filter((c) => c.kind === 'automated' && c.suite_id).map((c) => c.suite_id!)),
+  );
+  const caseById = new Map(cases.map((c) => [c.id, c]));
 
   const loadCore = async () => {
     try {
@@ -127,14 +152,18 @@ export default function App() {
   const loadProjectData = async (pid: string) => {
     if (!pid) return;
     try {
-      const [e, c, pl] = await Promise.all([
+      const [e, c, pl, sc, bl] = await Promise.all([
         api.listEnvironments(pid),
         api.listCases(pid),
         api.listPlans(pid),
+        api.listSchedules(pid),
+        api.listBaselines(pid),
       ]);
       setEnvs(e);
       setCases(c);
       setPlans(pl);
+      setSchedules(sc);
+      setBaselines(bl);
     } catch (err) {
       notify(`加载项目详情失败: ${(err as Error).message}`);
     }
@@ -144,12 +173,10 @@ export default function App() {
     loadCore();
     const hash = window.location.hash;
     if (hash.startsWith('#/runs/')) {
-      const id = hash.replace('#/runs/', '');
-      setSelectedRunId(id);
+      setSelectedRunId(hash.replace('#/runs/', ''));
       setTab('runs');
     } else if (hash.startsWith('#/plans/')) {
-      const id = hash.replace('#/plans/', '');
-      setSelectedPlanId(id);
+      setSelectedPlanId(hash.replace('#/plans/', ''));
       setTab('cases');
     }
   }, []);
@@ -158,12 +185,15 @@ export default function App() {
     if (selectedProjectId) loadProjectData(selectedProjectId);
   }, [selectedProjectId]);
 
+  // Fetch run detail + subscribe to SSE live log stream while active
   useEffect(() => {
     if (!selectedRunId) {
       setRunDetail(null);
+      setLiveLogs([]);
       return;
     }
     let alive = true;
+    setLiveLogs([]);
     const fetchDetail = async () => {
       try {
         const d = await api.getRunDetail(selectedRunId);
@@ -173,13 +203,23 @@ export default function App() {
       }
     };
     fetchDetail();
+
+    const es = new EventSource(`/api/v1/runs/${selectedRunId}/events`);
+    es.onmessage = (ev) => {
+      if (alive && ev.data) {
+        setLiveLogs((prev) => [...prev.slice(-200), ev.data]);
+      }
+    };
+
     const timer = setInterval(() => {
       if (runDetail && (runDetail.run.status === 'queued' || runDetail.run.status === 'running')) {
         fetchDetail();
       }
     }, 1500);
+
     return () => {
       alive = false;
+      es.close();
       clearInterval(timer);
     };
   }, [selectedRunId, runDetail?.run.status]);
@@ -239,6 +279,16 @@ export default function App() {
     }
   };
 
+  const handleDeleteEnv = async (envId: string) => {
+    try {
+      await api.deleteEnvironment(envId);
+      await loadProjectData(selectedProjectId);
+      notify('已删除环境');
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  };
+
   const handleSyncManifest = async () => {
     if (!selectedProjectId) return;
     try {
@@ -272,14 +322,62 @@ export default function App() {
     }
   };
 
+  const handleCancelRun = async (runId: string) => {
+    try {
+      await api.cancelRun(runId);
+      setRunDetail(await api.getRunDetail(runId));
+      await loadCore();
+      notify('已发送取消指令');
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  };
+
+  const handleUploadJUnit = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !selectedProjectId) return;
+    try {
+      const text = await file.text();
+      const run = await api.ingestJUnit(selectedProjectId, file.name.replace(/\.xml$/i, ''), 'main', text);
+      await loadCore();
+      setSelectedRunId(run.id);
+      notify(`已导入 JUnit 报告：通过 ${run.summary.passed}/${run.summary.total}`);
+    } catch (err) {
+      notify(`导入失败: ${(err as Error).message}`);
+    } finally {
+      e.target.value = '';
+    }
+  };
+
   const handleCreateCase = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedProjectId || !newCase.title.trim()) return;
+    const steps: ManualStep[] = [];
+    if (newCase.stepAction.trim() || newCase.stepExpected.trim()) {
+      steps.push({ action: newCase.stepAction.trim(), expected: newCase.stepExpected.trim() });
+    }
     try {
-      await api.createCase(selectedProjectId, { ...newCase, kind: 'manual', tags: [] });
-      setNewCase({ module_path: 'core', title: '', priority: 'P1' });
+      await api.createCase(selectedProjectId, {
+        module_path: newCase.module_path,
+        title: newCase.title,
+        priority: newCase.priority,
+        kind: 'manual',
+        tags: [],
+        steps,
+      });
+      setNewCase({ module_path: 'core', title: '', priority: 'P1', stepAction: '', stepExpected: '' });
       await loadProjectData(selectedProjectId);
       notify('已新建手工用例');
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  };
+
+  const handleDeleteCase = async (caseId: string) => {
+    try {
+      await api.deleteCase(caseId);
+      await loadProjectData(selectedProjectId);
+      notify('已删除用例');
     } catch (err) {
       notify((err as Error).message);
     }
@@ -319,8 +417,7 @@ export default function App() {
         notes: draft.notes,
       });
       if (selectedPlanId) {
-        const d = await api.getPlanDetail(selectedPlanId);
-        setPlanDetail(d);
+        setPlanDetail(await api.getPlanDetail(selectedPlanId));
       }
     } catch (err) {
       notify((err as Error).message);
@@ -329,7 +426,6 @@ export default function App() {
 
   const handleCreatePlanItemDefect = async (item: PlanItem) => {
     try {
-      // Persist latest draft notes before creating issue so the issue body includes them
       const draft = itemDrafts[item.id];
       if (draft && (draft.notes !== item.notes || draft.assignee !== item.assignee)) {
         await api.updatePlanItem(item.id, {
@@ -364,6 +460,43 @@ export default function App() {
       notify(verdict === 'approved' ? '已提交验收通过结论' : '已提交打回修改结论');
     } catch (err) {
       notify(`提交验收结论失败: ${(err as Error).message}`);
+    }
+  };
+
+  const handleCreateSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProjectId) return;
+    try {
+      await api.createSchedule(selectedProjectId, {
+        name: newSchedule.name,
+        suite_id: newSchedule.suite_id,
+        environment_id: newSchedule.environment_id || undefined,
+        git_ref: newSchedule.git_ref || 'main',
+        interval_mins: Number(newSchedule.interval_mins) || 60,
+      });
+      await loadProjectData(selectedProjectId);
+      notify(`已创建定时任务 ${newSchedule.name}`);
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  };
+
+  const handleToggleSchedule = async (sc: Schedule) => {
+    try {
+      await api.updateSchedule(sc.id, { enabled: !sc.enabled });
+      await loadProjectData(selectedProjectId);
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  };
+
+  const handleDeleteSchedule = async (id: string) => {
+    try {
+      await api.deleteSchedule(id);
+      await loadProjectData(selectedProjectId);
+      notify('已删除定时任务');
+    } catch (err) {
+      notify((err as Error).message);
     }
   };
 
@@ -404,6 +537,7 @@ export default function App() {
             { id: 'projects', label: '项目与触发', icon: FolderGit2 },
             { id: 'runs', label: '执行报告', icon: Terminal },
             { id: 'cases', label: '用例与验收计划', icon: ClipboardCheck },
+            { id: 'schedules', label: '定时回归与基线', icon: Clock },
           ].map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -458,7 +592,7 @@ export default function App() {
               <div>
                 <h1 className="text-2xl font-semibold text-white">持续测试总览</h1>
                 <p className="text-sm text-slate-400 mt-0.5">
-                  业务仓库直连 · Hurl 接口自动化 · k6 压测基线 · 轻量人工验收
+                  业务仓库直连 · Hurl 接口自动化 · k6 压测基线 · 人工 QA 验收闭环
                 </p>
               </div>
               <button
@@ -469,15 +603,13 @@ export default function App() {
               </button>
             </div>
 
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
               {[
                 { label: '接入项目', value: stats?.project_count ?? 0 },
                 { label: '测试用例', value: stats?.test_case_count ?? 0 },
                 { label: '总执行次数', value: stats?.total_runs ?? 0 },
-                {
-                  label: '近期通过率',
-                  value: `${(stats?.recent_pass_rate ?? 0).toFixed(1)}%`,
-                },
+                { label: '运行中任务', value: stats?.active_runs ?? 0 },
+                { label: '近期通过率', value: `${(stats?.recent_pass_rate ?? 0).toFixed(1)}%` },
               ].map((card) => (
                 <div
                   key={card.label}
@@ -627,8 +759,17 @@ export default function App() {
                       key={env.id}
                       className="flex items-center justify-between bg-surface-800/70 px-3 py-2 rounded-lg text-xs"
                     >
-                      <span className="font-medium text-indigo-300">{env.name}</span>
-                      <span className="font-mono text-slate-400">{env.base_url}</span>
+                      <div>
+                        <span className="font-medium text-indigo-300 mr-2">{env.name}</span>
+                        <span className="font-mono text-slate-400">{env.base_url}</span>
+                      </div>
+                      <button
+                        onClick={() => handleDeleteEnv(env.id)}
+                        className="text-slate-500 hover:text-rose-400"
+                        title="删除环境"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   ))}
                 </div>
@@ -651,6 +792,24 @@ export default function App() {
                     }
                     required
                   />
+                  {automatedSuites.length > 0 && (
+                    <div className="flex gap-1.5 flex-wrap mt-1.5">
+                      {automatedSuites.map((sid) => (
+                        <button
+                          key={sid}
+                          type="button"
+                          onClick={() => setTriggerForm({ ...triggerForm, suite_id: sid })}
+                          className={`px-2 py-0.5 text-[11px] rounded border font-mono ${
+                            triggerForm.suite_id === sid
+                              ? 'bg-indigo-500/20 border-indigo-400 text-indigo-200'
+                              : 'bg-surface-800 border-slate-700 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {sid}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div>
@@ -725,11 +884,24 @@ export default function App() {
         {tab === 'runs' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             <div className="lg:col-span-4 bg-surface-900 border border-slate-800 rounded-xl overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-800 font-medium text-sm flex justify-between">
+              <div className="px-4 py-3 border-b border-slate-800 font-medium text-sm flex items-center justify-between">
                 <span>执行记录</span>
-                <button onClick={loadCore} className="text-xs text-indigo-400">
-                  刷新
-                </button>
+                <div className="flex items-center gap-2">
+                  {selectedProjectId && (
+                    <label className="inline-flex items-center gap-1 px-2 py-0.5 text-xs bg-surface-800 hover:bg-surface-700 border border-slate-700 rounded cursor-pointer text-slate-300">
+                      <Upload className="w-3 h-3" /> 导入 JUnit
+                      <input
+                        type="file"
+                        accept=".xml"
+                        className="hidden"
+                        onChange={handleUploadJUnit}
+                      />
+                    </label>
+                  )}
+                  <button onClick={loadCore} className="text-xs text-indigo-400">
+                    刷新
+                  </button>
+                </div>
               </div>
               <div className="divide-y divide-slate-800/80 max-h-[75vh] overflow-y-auto">
                 {runs.map((r) => (
@@ -746,7 +918,7 @@ export default function App() {
                     </div>
                     <div className="text-xs text-slate-400 mt-1 flex justify-between">
                       <span>
-                        {r.runner_type} · {r.git_ref}
+                        {r.runner_type} · {r.git_ref} ({r.trigger_source})
                       </span>
                       <span>
                         {r.summary.passed}/{r.summary.total} · {r.summary.duration_ms}ms
@@ -760,12 +932,12 @@ export default function App() {
             <div className="lg:col-span-8 space-y-4">
               {!runDetail ? (
                 <div className="bg-surface-900 border border-slate-800 rounded-xl p-10 text-center text-slate-500">
-                  在左侧选择一次执行以查看详细断言、HTTP 快照与 k6 指标。
+                  在左侧选择一次执行以查看详细断言、HTTP 快照、SSE 实时日志与 k6 指标。
                 </div>
               ) : (
                 <>
                   <div className="bg-surface-900 border border-slate-800 rounded-xl p-5">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div>
                         <div className="flex items-center gap-2.5">
                           <h2 className="text-lg font-semibold text-white">
@@ -778,17 +950,29 @@ export default function App() {
                           Duration: {runDetail.run.summary.duration_ms}ms
                         </div>
                       </div>
-                      {runDetail.run.summary.perf && (
-                        <button
-                          onClick={async () => {
-                            await api.promoteBaseline(runDetail.run.id);
-                            notify('已将该次压测设为版本性能基线');
-                          }}
-                          className="px-3 py-1.5 text-xs bg-indigo-600 hover:bg-indigo-500 rounded-lg"
-                        >
-                          设为性能基线
-                        </button>
-                      )}
+                      <div className="flex items-center gap-2">
+                        {(runDetail.run.status === 'queued' ||
+                          runDetail.run.status === 'running') && (
+                          <button
+                            onClick={() => handleCancelRun(runDetail.run.id)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 text-xs bg-rose-600 hover:bg-rose-500 rounded-lg text-white"
+                          >
+                            <StopCircle className="w-3.5 h-3.5" /> 取消运行
+                          </button>
+                        )}
+                        {runDetail.run.summary.perf && (
+                          <button
+                            onClick={async () => {
+                              await api.promoteBaseline(runDetail.run.id);
+                              await loadProjectData(selectedProjectId);
+                              notify('已将该次压测设为版本性能基线');
+                            }}
+                            className="px-3 py-1.5 text-xs bg-indigo-600 hover:bg-indigo-500 rounded-lg"
+                          >
+                            设为性能基线
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     {runDetail.run.summary.perf && (
@@ -808,6 +992,27 @@ export default function App() {
                             <div className="text-sm font-semibold text-white mt-0.5">{v}</div>
                           </div>
                         ))}
+                      </div>
+                    )}
+
+                    {runDetail.run.summary.baseline_diff && (
+                      <div
+                        className={`mt-3 px-3 py-2 rounded-lg border text-xs flex items-center justify-between ${
+                          runDetail.run.summary.baseline_diff.regressed
+                            ? 'bg-rose-500/15 border-rose-500/40 text-rose-200'
+                            : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                        }`}
+                      >
+                        <span>
+                          基线对比（{runDetail.run.summary.baseline_diff.baseline_tag || 'Baseline'}
+                          ）：{runDetail.run.summary.baseline_diff.reason}
+                        </span>
+                        <span className="font-mono">
+                          P95 {runDetail.run.summary.baseline_diff.p95_delta_pct >= 0 ? '+' : ''}
+                          {runDetail.run.summary.baseline_diff.p95_delta_pct.toFixed(1)}% · RPS{' '}
+                          {runDetail.run.summary.baseline_diff.rps_delta_pct >= 0 ? '+' : ''}
+                          {runDetail.run.summary.baseline_diff.rps_delta_pct.toFixed(1)}%
+                        </span>
                       </div>
                     )}
                   </div>
@@ -851,6 +1056,22 @@ export default function App() {
                           </div>
                         </div>
 
+                        {res.defects && res.defects.length > 0 && (
+                          <div className="flex gap-1.5 flex-wrap">
+                            {res.defects.map((d) => (
+                              <a
+                                key={d.id}
+                                href={d.issue_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 hover:underline"
+                              >
+                                <Bug className="w-3 h-3" /> {d.scm_type} #{d.issue_number}
+                              </a>
+                            ))}
+                          </div>
+                        )}
+
                         {res.detail.assertions && res.detail.assertions.length > 0 && (
                           <div className="bg-surface-950/70 rounded-lg p-2.5 space-y-1 text-xs font-mono">
                             {res.detail.assertions.map((a, idx) => (
@@ -858,9 +1079,7 @@ export default function App() {
                                 <span className={a.passed ? 'text-emerald-300' : 'text-rose-300'}>
                                   {a.passed ? '✓' : '✗'} {a.expression}
                                 </span>
-                                <span className="text-slate-400">
-                                  actual={a.actual || '-'}
-                                </span>
+                                <span className="text-slate-400">actual={a.actual || '-'}</span>
                               </div>
                             ))}
                           </div>
@@ -886,11 +1105,17 @@ export default function App() {
                     ))}
                   </div>
 
-                  {runDetail.run.logs && (
+                  {(runDetail.run.logs || liveLogs.length > 0) && (
                     <div className="bg-surface-900 border border-slate-800 rounded-xl p-4">
-                      <div className="text-xs font-medium text-slate-400 mb-2">执行日志</div>
+                      <div className="text-xs font-medium text-slate-400 mb-2 flex items-center justify-between">
+                        <span>执行日志</span>
+                        {(runDetail.run.status === 'queued' ||
+                          runDetail.run.status === 'running') && (
+                          <span className="text-sky-400 animate-pulse">● SSE 实时流</span>
+                        )}
+                      </div>
                       <pre className="text-xs font-mono text-slate-300 bg-surface-950 p-3 rounded-lg overflow-x-auto max-h-60">
-                        {runDetail.run.logs}
+                        {runDetail.run.logs || liveLogs.join('\n')}
                       </pre>
                     </div>
                   )}
@@ -908,16 +1133,45 @@ export default function App() {
               <form onSubmit={handleCreateCase} className="space-y-2 text-sm">
                 <div className="flex gap-2">
                   <input
-                    className="w-28 bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-1.5"
+                    className="w-24 bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs"
                     placeholder="模块"
                     value={newCase.module_path}
                     onChange={(e) => setNewCase({ ...newCase, module_path: e.target.value })}
                   />
+                  <select
+                    className="w-16 bg-surface-800 border border-slate-700 rounded-lg px-1.5 py-1.5 text-xs"
+                    value={newCase.priority}
+                    onChange={(e) =>
+                      setNewCase({
+                        ...newCase,
+                        priority: e.target.value as 'P0' | 'P1' | 'P2' | 'P3',
+                      })
+                    }
+                  >
+                    <option value="P0">P0</option>
+                    <option value="P1">P1</option>
+                    <option value="P2">P2</option>
+                    <option value="P3">P3</option>
+                  </select>
                   <input
-                    className="flex-1 bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-1.5"
-                    placeholder="新增手工验收用例标题"
+                    className="flex-1 bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs"
+                    placeholder="手工验收用例标题"
                     value={newCase.title}
                     onChange={(e) => setNewCase({ ...newCase, title: e.target.value })}
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    className="bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs"
+                    placeholder="操作步骤（可选）"
+                    value={newCase.stepAction}
+                    onChange={(e) => setNewCase({ ...newCase, stepAction: e.target.value })}
+                  />
+                  <input
+                    className="bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs"
+                    placeholder="预期结果（可选）"
+                    value={newCase.stepExpected}
+                    onChange={(e) => setNewCase({ ...newCase, stepExpected: e.target.value })}
                   />
                 </div>
                 <button className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 rounded-lg text-xs text-white">
@@ -927,14 +1181,29 @@ export default function App() {
 
               <div className="divide-y divide-slate-800 max-h-[55vh] overflow-y-auto">
                 {cases.map((tc) => (
-                  <div key={tc.id} className="py-2.5 flex items-center justify-between text-xs">
+                  <div key={tc.id} className="py-2.5 flex items-center justify-between gap-2 text-xs">
                     <div>
+                      <span className="text-indigo-400 mr-1.5 font-mono">{tc.priority}</span>
                       <span className="text-slate-500 mr-1.5">[{tc.module_path}]</span>
                       <span className="text-slate-100 font-medium">{tc.title}</span>
+                      {tc.steps && tc.steps.length > 0 && (
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          步骤: {tc.steps[0].action} → 预期: {tc.steps[0].expected}
+                        </div>
+                      )}
                     </div>
-                    <span className="px-1.5 py-0.5 rounded bg-surface-800 text-slate-400">
-                      {tc.kind}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="px-1.5 py-0.5 rounded bg-surface-800 text-slate-400">
+                        {tc.kind}
+                      </span>
+                      <button
+                        onClick={() => handleDeleteCase(tc.id)}
+                        className="text-slate-500 hover:text-rose-400"
+                        title="删除用例"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -984,7 +1253,6 @@ export default function App() {
 
               {planDetail && (
                 <div className="space-y-4 border-t border-slate-800 pt-3">
-                  {/* Acceptance counts summary */}
                   <div className="grid grid-cols-4 gap-2 text-center text-xs">
                     {[
                       [
@@ -1015,7 +1283,6 @@ export default function App() {
                     ))}
                   </div>
 
-                  {/* Inline QA feedback checklist */}
                   <div className="divide-y divide-slate-800">
                     {planDetail.items.map((item) => {
                       const draft = itemDrafts[item.id] || {
@@ -1025,6 +1292,7 @@ export default function App() {
                       const dirty =
                         draft.assignee !== (item.assignee || '') ||
                         draft.notes !== (item.notes || '');
+                      const fullCase = caseById.get(item.case_id);
                       return (
                         <div key={item.id} className="py-3 space-y-2">
                           <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1033,6 +1301,11 @@ export default function App() {
                               <span className="text-slate-500 ml-2">
                                 {item.module_path} · {item.kind} · {item.priority}
                               </span>
+                              {fullCase?.steps && fullCase.steps.length > 0 && (
+                                <div className="text-[11px] text-slate-400 mt-0.5">
+                                  步骤：{fullCase.steps[0].action} → 预期：{fullCase.steps[0].expected}
+                                </div>
+                              )}
                             </div>
                             <div className="flex items-center gap-1">
                               {(['pass', 'fail', 'blocked', 'pending'] as ManualStatus[]).map(
@@ -1062,7 +1335,6 @@ export default function App() {
                             </div>
                           </div>
 
-                          {/* Inline assignee + notes feedback row */}
                           <div className="flex items-center gap-2 text-xs">
                             <input
                               className="w-24 bg-surface-800/80 border border-slate-700/80 rounded px-2 py-1 text-slate-200 placeholder:text-slate-500"
@@ -1074,7 +1346,9 @@ export default function App() {
                                   [item.id]: { ...draft, assignee: e.target.value },
                                 })
                               }
-                              onBlur={() => dirty && handleUpdatePlanItem(item, item.manual_status, draft)}
+                              onBlur={() =>
+                                dirty && handleUpdatePlanItem(item, item.manual_status, draft)
+                              }
                             />
                             <input
                               className="flex-1 bg-surface-800/80 border border-slate-700/80 rounded px-2.5 py-1 text-slate-200 placeholder:text-slate-500"
@@ -1086,7 +1360,9 @@ export default function App() {
                                   [item.id]: { ...draft, notes: e.target.value },
                                 })
                               }
-                              onBlur={() => dirty && handleUpdatePlanItem(item, item.manual_status, draft)}
+                              onBlur={() =>
+                                dirty && handleUpdatePlanItem(item, item.manual_status, draft)
+                              }
                             />
                             {dirty && (
                               <button
@@ -1122,9 +1398,10 @@ export default function App() {
 
                   {/* Publish QA Verdict Panel */}
                   <div className="bg-surface-950/70 border border-slate-800 rounded-xl p-3.5 space-y-3">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
                       <span className="text-xs font-semibold text-white flex items-center gap-1.5">
-                        <Send className="w-3.5 h-3.5 text-indigo-400" /> 提交验收结论（回写 PR/MR 与飞书）
+                        <Send className="w-3.5 h-3.5 text-indigo-400" /> 提交验收结论（回写 PR/MR
+                        与飞书）
                       </span>
                       <div className="flex items-center gap-3 text-xs text-slate-300">
                         <label className="inline-flex items-center gap-1 cursor-pointer">
@@ -1161,7 +1438,7 @@ export default function App() {
                       />
                       <input
                         className="flex-1 bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-1.5"
-                        placeholder="填写整体验收总结（如：核心流程通过，可合并发版 / 发现 2 个阻塞项待修复）"
+                        placeholder="填写整体验收总结（如：核心流程通过，可合并发版）"
                         value={publishForm.summary_notes}
                         onChange={(e) =>
                           setPublishForm({ ...publishForm, summary_notes: e.target.value })
@@ -1221,6 +1498,160 @@ export default function App() {
                   </div>
                 </div>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* Schedules & Performance Baselines */}
+        {tab === 'schedules' && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 max-w-6xl">
+            <div className="bg-surface-900 border border-slate-800 rounded-xl p-5 space-y-4">
+              <h2 className="font-semibold text-white flex items-center gap-2 text-sm">
+                <Clock className="w-4 h-4 text-indigo-400" /> 定时回归 / 夜间压测任务
+              </h2>
+              <form onSubmit={handleCreateSchedule} className="space-y-2.5 text-xs">
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    className="bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-2"
+                    placeholder="任务名称"
+                    value={newSchedule.name}
+                    onChange={(e) => setNewSchedule({ ...newSchedule, name: e.target.value })}
+                    required
+                  />
+                  <input
+                    className="bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-2 font-mono"
+                    placeholder="Suite ID"
+                    value={newSchedule.suite_id}
+                    onChange={(e) => setNewSchedule({ ...newSchedule, suite_id: e.target.value })}
+                    required
+                  />
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <select
+                    className="bg-surface-800 border border-slate-700 rounded-lg px-2 py-2"
+                    value={newSchedule.environment_id}
+                    onChange={(e) =>
+                      setNewSchedule({ ...newSchedule, environment_id: e.target.value })
+                    }
+                  >
+                    <option value="">默认环境</option>
+                    {envs.map((env) => (
+                      <option key={env.id} value={env.id}>
+                        {env.name}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    className="bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-2 font-mono"
+                    placeholder="分支（main）"
+                    value={newSchedule.git_ref}
+                    onChange={(e) => setNewSchedule({ ...newSchedule, git_ref: e.target.value })}
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    className="bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-2 font-mono"
+                    placeholder="间隔（分钟）"
+                    value={newSchedule.interval_mins}
+                    onChange={(e) =>
+                      setNewSchedule({ ...newSchedule, interval_mins: e.target.value })
+                    }
+                  />
+                </div>
+                <button className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 rounded-lg text-white font-medium">
+                  创建定时任务
+                </button>
+              </form>
+
+              <div className="divide-y divide-slate-800">
+                {schedules.map((sc) => (
+                  <div key={sc.id} className="py-3 flex items-center justify-between text-xs">
+                    <div>
+                      <div className="font-medium text-slate-100">
+                        {sc.name}{' '}
+                        <span className="font-mono text-indigo-300 ml-1">({sc.suite_id})</span>
+                      </div>
+                      <div className="text-slate-400 mt-0.5">
+                        分支 `{sc.git_ref}` · 每 {sc.interval_mins} 分钟 · 下次执行{' '}
+                        {new Date(sc.next_run_at).toLocaleString()}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => handleToggleSchedule(sc)}
+                        className={`px-2 py-1 rounded border text-[11px] ${
+                          sc.enabled
+                            ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                            : 'bg-surface-800 border-slate-700 text-slate-400'
+                        }`}
+                      >
+                        {sc.enabled ? '已启用' : '已暂停'}
+                      </button>
+                      <button
+                        onClick={() => handleDeleteSchedule(sc.id)}
+                        className="text-slate-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {schedules.length === 0 && (
+                  <div className="py-6 text-center text-xs text-slate-500">
+                    暂无定时任务，可为接口回归或夜间 k6 压测配置周期执行。
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="bg-surface-900 border border-slate-800 rounded-xl p-5 space-y-4">
+              <h2 className="font-semibold text-white flex items-center gap-2 text-sm">
+                <Gauge className="w-4 h-4 text-emerald-400" /> k6 性能基线台账
+              </h2>
+              <div className="space-y-3">
+                {baselines.map((b) => (
+                  <div
+                    key={b.id}
+                    className="bg-surface-800/70 border border-slate-700/80 rounded-lg p-3.5 text-xs space-y-2"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-white font-mono">{b.suite_id}</span>
+                      <span className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 font-mono">
+                        {b.git_tag || 'baseline'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-2 text-center">
+                      <div className="bg-surface-900 rounded p-1.5">
+                        <div className="text-[10px] text-slate-400">P50</div>
+                        <div className="font-mono text-slate-100">
+                          {b.metrics.p50_ms.toFixed(1)}ms
+                        </div>
+                      </div>
+                      <div className="bg-surface-900 rounded p-1.5">
+                        <div className="text-[10px] text-slate-400">P95</div>
+                        <div className="font-mono text-emerald-300">
+                          {b.metrics.p95_ms.toFixed(1)}ms
+                        </div>
+                      </div>
+                      <div className="bg-surface-900 rounded p-1.5">
+                        <div className="text-[10px] text-slate-400">RPS</div>
+                        <div className="font-mono text-slate-100">{b.metrics.rps.toFixed(1)}</div>
+                      </div>
+                      <div className="bg-surface-900 rounded p-1.5">
+                        <div className="text-[10px] text-slate-400">错误率</div>
+                        <div className="font-mono text-slate-100">
+                          {(b.metrics.error_rate * 100).toFixed(2)}%
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+                {baselines.length === 0 && (
+                  <div className="py-10 text-center text-xs text-slate-500">
+                    暂无性能基线。运行一次 k6 压测套件后，在「执行报告」页点击「设为性能基线」即可锁定版本基准。
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         )}

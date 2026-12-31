@@ -83,6 +83,9 @@ type Orchestrator struct {
 	Feishu   *notify.FeishuNotifier
 	Runners  map[domain.RunnerType]runner.Runner
 	LogHub   *LogHub
+
+	cancelMu sync.Mutex
+	cancels  map[string]context.CancelFunc
 }
 
 func NewOrchestrator(cfg config.Config, st store.Store) *Orchestrator {
@@ -101,8 +104,32 @@ func NewOrchestrator(cfg config.Config, st store.Store) *Orchestrator {
 			domain.RunnerHTTP: hurlRunner,
 			domain.RunnerK6:   k6Runner,
 		},
-		LogHub: NewLogHub(),
+		LogHub:  NewLogHub(),
+		cancels: make(map[string]context.CancelFunc),
 	}
+}
+
+// CancelRun cancels an active execution context and marks the run as cancelled.
+func (o *Orchestrator) CancelRun(ctx context.Context, runID string) (domain.TestRun, error) {
+	run, err := o.Store.GetTestRun(ctx, runID)
+	if err != nil {
+		return domain.TestRun{}, err
+	}
+	o.cancelMu.Lock()
+	cancel, ok := o.cancels[runID]
+	o.cancelMu.Unlock()
+	if ok {
+		cancel()
+	}
+	if run.Status == domain.RunQueued || run.Status == domain.RunRunning {
+		fin := time.Now().UTC()
+		run.Status = domain.RunCancelled
+		run.FinishedAt = &fin
+		run.Logs += "\n[cancelled] Run cancelled by user.\n"
+		_ = o.Store.UpdateTestRun(ctx, run)
+		o.LogHub.Publish(runID, "[cancelled] Run cancelled by user.")
+	}
+	return run, nil
 }
 
 // SyncManifest fetches .testops.yaml from the project's repository and upserts automated test cases.
@@ -219,7 +246,18 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, req TriggerRunRequest) (d
 	return run, nil
 }
 
-func (o *Orchestrator) executeRun(ctx context.Context, project domain.Project, run domain.TestRun, vars map[string]string, vusOverride int, durOverride string) {
+func (o *Orchestrator) executeRun(parentCtx context.Context, project domain.Project, run domain.TestRun, vars map[string]string, vusOverride int, durOverride string) {
+	ctx, cancel := context.WithCancel(parentCtx)
+	o.cancelMu.Lock()
+	o.cancels[run.ID] = cancel
+	o.cancelMu.Unlock()
+	defer func() {
+		cancel()
+		o.cancelMu.Lock()
+		delete(o.cancels, run.ID)
+		o.cancelMu.Unlock()
+	}()
+
 	now := time.Now().UTC()
 	run.Status = domain.RunRunning
 	run.StartedAt = &now
@@ -247,12 +285,17 @@ func (o *Orchestrator) executeRun(ctx context.Context, project domain.Project, r
 
 	failRun := func(err error) {
 		fin := time.Now().UTC()
-		run.Status = domain.RunError
+		if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
+			run.Status = domain.RunCancelled
+			logf("CANCELLED: run aborted")
+		} else {
+			run.Status = domain.RunError
+			logf("ERROR: " + err.Error())
+		}
 		run.FinishedAt = &fin
-		logf("ERROR: " + err.Error())
 		run.Logs = logBuilder.String()
-		_ = o.Store.UpdateTestRun(ctx, run)
-		o.postCallbacks(ctx, provider, project, run, reportURL)
+		_ = o.Store.UpdateTestRun(context.Background(), run)
+		o.postCallbacks(context.Background(), provider, project, run, reportURL)
 	}
 
 	workDir, cleanup, err := o.prepareWorkspace(ctx, project, run.GitRef)

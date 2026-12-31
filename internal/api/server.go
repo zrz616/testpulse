@@ -1,6 +1,9 @@
 package api
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/zrz616/testpulse/internal/domain"
 	"github.com/zrz616/testpulse/internal/service"
@@ -64,7 +68,18 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/runs", s.handleListRuns)
 	mux.HandleFunc("POST /api/v1/runs", s.handleTriggerRun)
 	mux.HandleFunc("GET /api/v1/runs/{id}", s.handleGetRunDetail)
+	mux.HandleFunc("POST /api/v1/runs/{id}/cancel", s.handleCancelRun)
 	mux.HandleFunc("GET /api/v1/runs/{id}/events", s.handleRunEvents)
+
+	// Schedules
+	mux.HandleFunc("GET /api/v1/projects/{id}/schedules", s.handleListSchedules)
+	mux.HandleFunc("POST /api/v1/projects/{id}/schedules", s.handleCreateSchedule)
+	mux.HandleFunc("PATCH /api/v1/schedules/{id}", s.handleUpdateSchedule)
+	mux.HandleFunc("DELETE /api/v1/schedules/{id}", s.handleDeleteSchedule)
+
+	// SCM Webhooks (auto-trigger tagged suites from GitHub / GitLab events)
+	mux.HandleFunc("POST /api/v1/webhooks/github", s.handleGitHubWebhook)
+	mux.HandleFunc("POST /api/v1/webhooks/gitlab", s.handleGitLabWebhook)
 
 	// Performance Baselines
 	mux.HandleFunc("GET /api/v1/projects/{id}/baselines", s.handleListBaselines)
@@ -78,7 +93,7 @@ func (s *Server) Routes() http.Handler {
 		mux.Handle("/", s.UI)
 	}
 
-	return withCORS(mux)
+	return withCORS(s.withOptionalAPIKey(mux))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -434,6 +449,330 @@ func (s *Server) handleGetRunDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"run":     run,
 		"results": results,
+	})
+}
+
+func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
+	run, err := s.Orch.CancelRun(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, run)
+}
+
+func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
+	items, err := s.Store.ListSchedules(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
+	var sch domain.Schedule
+	if err := decodeJSON(r, &sch); err != nil {
+		writeBadRequest(w, err.Error())
+		return
+	}
+	sch.ProjectID = r.PathValue("id")
+	if strings.TrimSpace(sch.Name) == "" || strings.TrimSpace(sch.SuiteID) == "" {
+		writeBadRequest(w, "name and suite_id are required")
+		return
+	}
+	if sch.IntervalMins <= 0 {
+		sch.IntervalMins = 60
+	}
+	sch.Enabled = true
+	sch.NextRunAt = time.Now().UTC().Add(time.Duration(sch.IntervalMins) * time.Minute)
+	created, err := s.Store.CreateSchedule(r.Context(), sch)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled      *bool  `json:"enabled"`
+		IntervalMins *int   `json:"interval_mins"`
+		Name         string `json:"name"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeBadRequest(w, err.Error())
+		return
+	}
+	all, err := s.Store.ListSchedules(r.Context(), "")
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	id := r.PathValue("id")
+	for _, sc := range all {
+		if sc.ID != id {
+			continue
+		}
+		if req.Enabled != nil {
+			sc.Enabled = *req.Enabled
+		}
+		if req.IntervalMins != nil && *req.IntervalMins > 0 {
+			sc.IntervalMins = *req.IntervalMins
+			sc.NextRunAt = time.Now().UTC().Add(time.Duration(sc.IntervalMins) * time.Minute)
+		}
+		if strings.TrimSpace(req.Name) != "" {
+			sc.Name = strings.TrimSpace(req.Name)
+		}
+		updated, uErr := s.Store.UpdateSchedule(r.Context(), sc)
+		if uErr != nil {
+			writeErr(w, uErr)
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+		return
+	}
+	writeErr(w, store.ErrNotFound)
+}
+
+func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
+	if err := s.Store.DeleteSchedule(r.Context(), r.PathValue("id")); err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		writeBadRequest(w, "read body failed")
+		return
+	}
+	if secret := s.Orch.Cfg.WebhookSecret; secret != "" {
+		sig := r.Header.Get("X-Hub-Signature-256")
+		if !verifyGitHubHMAC(raw, secret, sig) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid github webhook signature"})
+			return
+		}
+	}
+	event := r.Header.Get("X-GitHub-Event")
+	var payload struct {
+		Action     string `json:"action"`
+		Ref        string `json:"ref"`
+		After      string `json:"after"`
+		Number     int    `json:"number"`
+		Repository struct {
+			HTMLURL string `json:"html_url"`
+			CloneURL string `json:"clone_url"`
+		} `json:"repository"`
+		PullRequest struct {
+			Head struct {
+				Ref string `json:"ref"`
+				SHA string `json:"sha"`
+			} `json:"head"`
+		} `json:"pull_request"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		writeBadRequest(w, "invalid json payload")
+		return
+	}
+
+	repoURL := payload.Repository.HTMLURL
+	if repoURL == "" {
+		repoURL = payload.Repository.CloneURL
+	}
+	var gitRef, sha, matchTag string
+	var prNum int
+	switch event {
+	case "push":
+		gitRef = strings.TrimPrefix(payload.Ref, "refs/heads/")
+		sha = payload.After
+		matchTag = "main"
+	case "pull_request":
+		if payload.Action != "opened" && payload.Action != "synchronize" && payload.Action != "reopened" {
+			writeJSON(w, http.StatusOK, map[string]any{"ignored": true, "reason": "pr action " + payload.Action})
+			return
+		}
+		gitRef = payload.PullRequest.Head.Ref
+		sha = payload.PullRequest.Head.SHA
+		prNum = payload.Number
+		matchTag = "pr"
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"ignored": true, "event": event})
+		return
+	}
+
+	triggered, err := s.dispatchWebhookRuns(r, repoURL, gitRef, sha, prNum, matchTag)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"triggered_runs": triggered})
+}
+
+func (s *Server) handleGitLabWebhook(w http.ResponseWriter, r *http.Request) {
+	if secret := s.Orch.Cfg.WebhookSecret; secret != "" {
+		if r.Header.Get("X-Gitlab-Token") != secret {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid gitlab webhook token"})
+			return
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		writeBadRequest(w, "read body failed")
+		return
+	}
+	var payload struct {
+		ObjectKind string `json:"object_kind"`
+		Ref        string `json:"ref"`
+		After      string `json:"after"`
+		Project    struct {
+			WebURL          string `json:"web_url"`
+			GitHTTPURL      string `json:"git_http_url"`
+			PathWithNS      string `json:"path_with_namespace"`
+		} `json:"project"`
+		ObjectAttributes struct {
+			Action       string `json:"action"`
+			IID          int    `json:"iid"`
+			SourceBranch string `json:"source_branch"`
+			LastCommit   struct {
+				ID string `json:"id"`
+			} `json:"last_commit"`
+		} `json:"object_attributes"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		writeBadRequest(w, "invalid json payload")
+		return
+	}
+	repoKey := payload.Project.PathWithNS
+	if repoKey == "" {
+		repoKey = payload.Project.WebURL
+	}
+	var gitRef, sha, matchTag string
+	var prNum int
+	switch payload.ObjectKind {
+	case "push":
+		gitRef = strings.TrimPrefix(payload.Ref, "refs/heads/")
+		sha = payload.After
+		matchTag = "main"
+	case "merge_request":
+		act := payload.ObjectAttributes.Action
+		if act != "open" && act != "update" && act != "reopen" {
+			writeJSON(w, http.StatusOK, map[string]any{"ignored": true, "reason": "mr action " + act})
+			return
+		}
+		gitRef = payload.ObjectAttributes.SourceBranch
+		sha = payload.ObjectAttributes.LastCommit.ID
+		prNum = payload.ObjectAttributes.IID
+		matchTag = "pr"
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"ignored": true, "object_kind": payload.ObjectKind})
+		return
+	}
+
+	triggered, err := s.dispatchWebhookRuns(r, repoKey, gitRef, sha, prNum, matchTag)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"triggered_runs": triggered})
+}
+
+func (s *Server) dispatchWebhookRuns(r *http.Request, repoHint, gitRef, sha string, prNum int, matchTag string) ([]domain.TestRun, error) {
+	projects, err := s.Store.ListProjects(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	normHint := normalizeRepoMatch(repoHint)
+	var matched *domain.Project
+	for i := range projects {
+		normProj := normalizeRepoMatch(projects[i].RepoURL)
+		if normProj == normHint || strings.HasSuffix(normProj, "/"+normHint) || strings.HasSuffix(normHint, "/"+normProj) {
+			matched = &projects[i]
+			break
+		}
+	}
+	if matched == nil {
+		return []domain.TestRun{}, nil
+	}
+
+	cases, _ := s.Store.ListTestCases(r.Context(), matched.ID)
+	envs, _ := s.Store.ListEnvironments(r.Context(), matched.ID)
+	envID := ""
+	if len(envs) > 0 {
+		envID = envs[0].ID
+	}
+
+	seenSuites := map[string]bool{}
+	var runs []domain.TestRun
+	for _, tc := range cases {
+		if tc.Kind != "automated" || tc.SuiteID == "" || seenSuites[tc.SuiteID] {
+			continue
+		}
+		hasTag := false
+		for _, t := range tc.Tags {
+			if t == matchTag || t == "smoke" {
+				hasTag = true
+				break
+			}
+		}
+		if !hasTag {
+			continue
+		}
+		seenSuites[tc.SuiteID] = true
+		run, err := s.Orch.TriggerRun(r.Context(), service.TriggerRunRequest{
+			ProjectID:     matched.ID,
+			EnvironmentID: envID,
+			SuiteID:       tc.SuiteID,
+			TriggerSource: "cli",
+			GitRef:        gitRef,
+			CommitSHA:     sha,
+			PRNumber:      prNum,
+		})
+		if err == nil {
+			runs = append(runs, run)
+		}
+	}
+	return runs, nil
+}
+
+func normalizeRepoMatch(s string) string {
+	s = strings.TrimSpace(strings.ToLower(s))
+	s = strings.TrimSuffix(s, ".git")
+	s = strings.TrimRight(s, "/")
+	return s
+}
+
+func verifyGitHubHMAC(body []byte, secret, sigHeader string) bool {
+	if !strings.HasPrefix(sigHeader, "sha256=") {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	return hmac.Equal([]byte(expected), []byte(sigHeader))
+}
+
+func (s *Server) withOptionalAPIKey(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := ""
+		if s.Orch != nil {
+			key = s.Orch.Cfg.APIKey
+		}
+		if key != "" && strings.HasPrefix(r.URL.Path, "/api/v1/") &&
+			r.URL.Path != "/api/v1/health" &&
+			!strings.HasPrefix(r.URL.Path, "/api/v1/webhooks/") {
+			auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if auth == "" {
+				auth = r.Header.Get("X-API-Key")
+			}
+			if auth != key {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized: invalid API key"})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 

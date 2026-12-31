@@ -63,6 +63,13 @@ type Store interface {
 	// Defect Links
 	CreateDefectLink(ctx context.Context, link domain.DefectLink) (domain.DefectLink, error)
 
+	// Schedules
+	CreateSchedule(ctx context.Context, sch domain.Schedule) (domain.Schedule, error)
+	ListSchedules(ctx context.Context, projectID string) ([]domain.Schedule, error)
+	UpdateSchedule(ctx context.Context, sch domain.Schedule) (domain.Schedule, error)
+	DeleteSchedule(ctx context.Context, id string) error
+	ListDueSchedules(ctx context.Context) ([]domain.Schedule, error)
+
 	// Dashboard
 	GetDashboardStats(ctx context.Context) (domain.DashboardStats, error)
 }

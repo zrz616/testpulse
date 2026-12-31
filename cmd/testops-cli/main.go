@@ -95,7 +95,7 @@ func cmdRun(args []string) {
 	}
 	b, _ := json.Marshal(payload)
 	endpoint := strings.TrimRight(*server, "/") + "/api/v1/runs"
-	resp, err := http.Post(endpoint, "application/json", bytes.NewReader(b))
+	resp, err := doAuthRequest(http.MethodPost, endpoint, "application/json", bytes.NewReader(b))
 	if err != nil {
 		fatal("trigger run: %v", err)
 	}
@@ -116,7 +116,7 @@ func cmdRun(args []string) {
 	pollURL := fmt.Sprintf("%s/api/v1/runs/%s", strings.TrimRight(*server, "/"), run.ID)
 	for {
 		time.Sleep(1 * time.Second)
-		r, err := http.Get(pollURL)
+		r, err := doAuthRequest(http.MethodGet, pollURL, "", nil)
 		if err != nil {
 			fatal("poll run: %v", err)
 		}
@@ -161,7 +161,7 @@ func cmdIngestJUnit(args []string) {
 	}
 	endpoint := fmt.Sprintf("%s/api/v1/projects/%s/junit?suite_id=%s&git_ref=%s&commit_sha=%s",
 		strings.TrimRight(*server, "/"), *projectID, *suiteID, *gitRef, *sha)
-	resp, err := http.Post(endpoint, "application/xml", bytes.NewReader(xmlBytes))
+	resp, err := doAuthRequest(http.MethodPost, endpoint, "application/xml", bytes.NewReader(xmlBytes))
 	if err != nil {
 		fatal("upload junit: %v", err)
 	}
@@ -173,6 +173,20 @@ func cmdIngestJUnit(args []string) {
 	var run domain.TestRun
 	_ = json.Unmarshal(raw, &run)
 	fmt.Printf("Ingested JUnit run %s: %s (%d/%d passed)\n", run.ID, run.Status, run.Summary.Passed, run.Summary.Total)
+}
+
+func doAuthRequest(method, url, contentType string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequest(method, url, body)
+	if err != nil {
+		return nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if key := strings.TrimSpace(os.Getenv("TESTPULSE_API_KEY")); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	return http.DefaultClient.Do(req)
 }
 
 func envOr(key, fallback string) string {

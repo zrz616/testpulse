@@ -1,0 +1,35 @@
+# Drop-in Argo CD PostSync Hook: triggers TestPulse API smoke suite against the newly deployed environment.
+# Replaces inline smoke scripts in gitops-test while preserving version-locked tests in the business repo.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: testpulse-postsync-smoke-
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 180
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: testpulse-trigger
+          image: harbor.tapmaster.io/apps/testpulse:latest
+          command:
+            - /usr/local/bin/testops-cli
+            - run
+            - --server=http://testpulse.testpulse.svc
+            - --project=<REPLACE_PROJECT_UUID>
+            - --suite=smoke-api
+            - --base-url=https://admin-video-test.tapmaster.io
+            - --ref=main
+            - --source=argocd
+            - --wait=true
+          env:
+            - name: TESTPULSE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-ci-token
+                  key: api-key
+                  optional: true

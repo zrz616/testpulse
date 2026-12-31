@@ -10,8 +10,9 @@
   - **k6 Runner**：支持本地 `k6` 或 Docker `grafana/k6` 执行，自动解析 `P50/P90/P95/P99/RPS/ErrorRate`，并对比历史性能基线拦截退化。
   - **JUnit XML 上报**：兼容 Go / Python / TypeScript / Rust 单测报告汇聚。
 - **GitHub & GitLab 统一适配**：支持拉取仓库配置、更新 Commit Status、发送 PR/MR 折叠摘要评论、以及失败用例一键提 Issue（GitLab 适配层自动规范化自建实例的外部 Base URL）。
-- **轻量用例库与人工验收计划**：列表管理手工+自动化用例，按版本/PR 建验收清单（`pass / fail / blocked`），替代飞书多维表格。
-- **极简部署**：Go 控制面 + `go:embed` 单镜像内置 React 前端 + 单 PostgreSQL 16 实例（本地无库时可自动以内存模式秒启）。
+- **轻量用例库与人工 QA 验收闭环**：列表管理手工（支持步骤/预期）+ 自动化用例，按版本/PR 建验收清单（`pass / fail / blocked` + 验收人/备注 + 失败一键提 Issue），一键提交 **`QA Approved / Changes Requested`** 回写 PR/MR 评论与飞书卡片。
+- **定时回归 & 原生 Webhook**：内置定时任务调度器（夜间接口回归/定时 k6 压测）、任务一键取消、SSE 实时日志流、GitHub/GitLab 原生 Webhook 触发与可选 `TESTPULSE_API_KEY` 鉴权。
+- **极简部署 & CI/CD 模板**：Go 控制面 + `go:embed` 单镜像内置 React 前端 + PostgreSQL 16；仓库内置 K3s 部署清单（`deploy/k8s/`）、Argo CD `PostSync` Hook 与 Jenkinsfile 接入片段（`examples/cicd/`）。
 
 ## 快速开始
 

@@ -12,6 +12,8 @@ type Config struct {
 	ExecutorMode     string // "local", "docker", "k8s"
 	PublicURL        string
 	WorkspaceDir     string
+	APIKey           string
+	WebhookSecret    string
 	GitHubToken      string
 	GitLabToken      string
 	FeishuWebhookURL string
@@ -34,6 +36,8 @@ func Load() Config {
 		ExecutorMode:     envOrDefault("TESTPULSE_EXECUTOR", "local"),
 		PublicURL:        strings.TrimRight(envOrDefault("TESTPULSE_PUBLIC_URL", "http://localhost:8080"), "/"),
 		WorkspaceDir:     envOrDefault("TESTPULSE_WORKSPACE_DIR", "/tmp/testpulse-work"),
+		APIKey:           strings.TrimSpace(os.Getenv("TESTPULSE_API_KEY")),
+		WebhookSecret:    strings.TrimSpace(os.Getenv("TESTPULSE_WEBHOOK_SECRET")),
 		GitHubToken:      os.Getenv("GITHUB_TOKEN"),
 		GitLabToken:      os.Getenv("GITLAB_TOKEN"),
 		FeishuWebhookURL: os.Getenv("FEISHU_WEBHOOK_URL"),
