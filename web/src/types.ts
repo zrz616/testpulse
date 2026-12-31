@@ -47,6 +47,7 @@ export interface TestPlan {
   name: string;
   description: string;
   git_ref: string;
+  pr_number?: number;
   status: string;
   created_at: string;
 }
@@ -62,6 +63,24 @@ export interface PlanItem {
   manual_status: ManualStatus;
   assignee: string;
   notes: string;
+  defects?: DefectLink[];
+}
+
+export interface PublishPlanResponse {
+  plan: TestPlan;
+  verdict: string;
+  summary: {
+    total: number;
+    pass: number;
+    fail: number;
+    blocked: number;
+    pending: number;
+  };
+  pr_comment_posted: boolean;
+  pr_comment_error?: string;
+  feishu_sent: boolean;
+  feishu_error?: string;
+  markdown: string;
 }
 
 export interface PerfMetrics {
@@ -138,7 +157,8 @@ export interface HTTPSnapshot {
 
 export interface DefectLink {
   id: string;
-  result_id: string;
+  result_id?: string;
+  plan_item_id?: string;
   scm_type: SCMType;
   issue_number: string;
   issue_url: string;

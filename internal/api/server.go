@@ -56,7 +56,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/projects/{id}/plans", s.handleCreatePlan)
 	mux.HandleFunc("GET /api/v1/plans/{id}", s.handleGetPlanDetail)
 	mux.HandleFunc("PATCH /api/v1/plans/{id}", s.handleUpdatePlanStatus)
+	mux.HandleFunc("POST /api/v1/plans/{id}/publish", s.handlePublishPlan)
 	mux.HandleFunc("PATCH /api/v1/plan-items/{id}", s.handleUpdatePlanItem)
+	mux.HandleFunc("POST /api/v1/plan-items/{id}/defect", s.handleCreatePlanItemDefect)
 
 	// Test Runs & Reports
 	mux.HandleFunc("GET /api/v1/runs", s.handleListRuns)
@@ -283,6 +285,7 @@ func (s *Server) handleCreatePlan(w http.ResponseWriter, r *http.Request) {
 		Name        string   `json:"name"`
 		Description string   `json:"description"`
 		GitRef      string   `json:"git_ref"`
+		PRNumber    int      `json:"pr_number"`
 		CaseIDs     []string `json:"case_ids"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
@@ -298,6 +301,7 @@ func (s *Server) handleCreatePlan(w http.ResponseWriter, r *http.Request) {
 		Name:        req.Name,
 		Description: req.Description,
 		GitRef:      req.GitRef,
+		PRNumber:    req.PRNumber,
 	}, req.CaseIDs)
 	if err != nil {
 		writeErr(w, err)
@@ -355,6 +359,33 @@ func (s *Server) handleUpdatePlanItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleCreatePlanItemDefect(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Title string `json:"title"`
+	}
+	_ = decodeJSON(r, &req)
+	link, err := s.Orch.CreateDefectFromPlanItem(r.Context(), r.PathValue("id"), req.Title)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, link)
+}
+
+func (s *Server) handlePublishPlan(w http.ResponseWriter, r *http.Request) {
+	var req service.PublishPlanRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeBadRequest(w, err.Error())
+		return
+	}
+	resp, err := s.Orch.PublishPlanVerdict(r.Context(), r.PathValue("id"), req)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {

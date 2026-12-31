@@ -10,6 +10,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Send,
   Terminal,
   XCircle,
 } from 'lucide-react';
@@ -20,6 +21,7 @@ import type {
   ManualStatus,
   PlanItem,
   Project,
+  PublishPlanResponse,
   RunResult,
   SCMType,
   TestCase,
@@ -91,6 +93,17 @@ export default function App() {
     priority: 'P1' as 'P0' | 'P1' | 'P2' | 'P3',
   });
   const [newPlanName, setNewPlanName] = useState('');
+  const [newPlanPR, setNewPlanPR] = useState('');
+  const [itemDrafts, setItemDrafts] = useState<Record<string, { assignee: string; notes: string }>>(
+    {},
+  );
+  const [publishForm, setPublishForm] = useState({
+    pr_number: '',
+    summary_notes: '',
+    post_pr_comment: true,
+    notify_feishu: true,
+  });
+  const [publishResult, setPublishResult] = useState<PublishPlanResponse | null>(null);
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -134,6 +147,10 @@ export default function App() {
       const id = hash.replace('#/runs/', '');
       setSelectedRunId(id);
       setTab('runs');
+    } else if (hash.startsWith('#/plans/')) {
+      const id = hash.replace('#/plans/', '');
+      setSelectedPlanId(id);
+      setTab('cases');
     }
   }, []);
 
@@ -170,9 +187,25 @@ export default function App() {
   useEffect(() => {
     if (!selectedPlanId) {
       setPlanDetail(null);
+      setPublishResult(null);
       return;
     }
-    api.getPlanDetail(selectedPlanId).then(setPlanDetail).catch(() => {});
+    api
+      .getPlanDetail(selectedPlanId)
+      .then((d) => {
+        setPlanDetail(d);
+        setPublishResult(null);
+        setPublishForm((prev) => ({
+          ...prev,
+          pr_number: d.plan.pr_number ? String(d.plan.pr_number) : '',
+        }));
+        const drafts: Record<string, { assignee: string; notes: string }> = {};
+        for (const it of d.items) {
+          drafts[it.id] = { assignee: it.assignee || '', notes: it.notes || '' };
+        }
+        setItemDrafts(drafts);
+      })
+      .catch(() => {});
   }, [selectedPlanId]);
 
   const handleCreateProject = async (e: React.FormEvent) => {
@@ -260,9 +293,11 @@ export default function App() {
         name: newPlanName,
         description: '',
         git_ref: 'main',
+        pr_number: newPlanPR ? Number(newPlanPR) : 0,
         case_ids: cases.map((c) => c.id),
       });
       setNewPlanName('');
+      setNewPlanPR('');
       await loadProjectData(selectedProjectId);
       setSelectedPlanId(plan.id);
       notify(`已创建验收计划 ${plan.name}（关联 ${cases.length} 条用例）`);
@@ -271,12 +306,17 @@ export default function App() {
     }
   };
 
-  const handleUpdatePlanItem = async (item: PlanItem, status: ManualStatus) => {
+  const handleUpdatePlanItem = async (
+    item: PlanItem,
+    status: ManualStatus,
+    overrideDraft?: { assignee: string; notes: string },
+  ) => {
+    const draft = overrideDraft || itemDrafts[item.id] || { assignee: item.assignee, notes: item.notes };
     try {
       await api.updatePlanItem(item.id, {
         manual_status: status,
-        assignee: item.assignee || 'qa',
-        notes: item.notes,
+        assignee: draft.assignee,
+        notes: draft.notes,
       });
       if (selectedPlanId) {
         const d = await api.getPlanDetail(selectedPlanId);
@@ -284,6 +324,46 @@ export default function App() {
       }
     } catch (err) {
       notify((err as Error).message);
+    }
+  };
+
+  const handleCreatePlanItemDefect = async (item: PlanItem) => {
+    try {
+      // Persist latest draft notes before creating issue so the issue body includes them
+      const draft = itemDrafts[item.id];
+      if (draft && (draft.notes !== item.notes || draft.assignee !== item.assignee)) {
+        await api.updatePlanItem(item.id, {
+          manual_status: item.manual_status,
+          assignee: draft.assignee,
+          notes: draft.notes,
+        });
+      }
+      const link = await api.createPlanItemDefect(item.id);
+      notify(`已为人工用例创建 Issue #${link.issue_number}`);
+      if (selectedPlanId) {
+        setPlanDetail(await api.getPlanDetail(selectedPlanId));
+      }
+    } catch (err) {
+      notify(`提单失败: ${(err as Error).message}`);
+    }
+  };
+
+  const handlePublishPlanVerdict = async (verdict: 'approved' | 'changes_requested') => {
+    if (!selectedPlanId) return;
+    try {
+      const res = await api.publishPlanVerdict(selectedPlanId, {
+        verdict,
+        pr_number: publishForm.pr_number ? Number(publishForm.pr_number) : undefined,
+        summary_notes: publishForm.summary_notes,
+        post_pr_comment: publishForm.post_pr_comment,
+        notify_feishu: publishForm.notify_feishu,
+      });
+      setPublishResult(res);
+      await loadProjectData(selectedProjectId);
+      setPlanDetail(await api.getPlanDetail(selectedPlanId));
+      notify(verdict === 'approved' ? '已提交验收通过结论' : '已提交打回修改结论');
+    } catch (err) {
+      notify(`提交验收结论失败: ${(err as Error).message}`);
     }
   };
 
@@ -861,14 +941,20 @@ export default function App() {
             </div>
 
             <div className="lg:col-span-7 bg-surface-900 border border-slate-800 rounded-xl p-4 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <h2 className="font-semibold text-white text-sm">发版 / PR 人工验收计划</h2>
                 <form onSubmit={handleCreatePlan} className="flex gap-2">
                   <input
-                    className="bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-1 text-xs"
-                    placeholder="计划名称（如 v1.3.0 验收）"
+                    className="w-40 bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-1 text-xs"
+                    placeholder="计划名（如 PR-61 验收）"
                     value={newPlanName}
                     onChange={(e) => setNewPlanName(e.target.value)}
+                  />
+                  <input
+                    className="w-20 bg-surface-800 border border-slate-700 rounded-lg px-2 py-1 text-xs font-mono"
+                    placeholder="PR #"
+                    value={newPlanPR}
+                    onChange={(e) => setNewPlanPR(e.target.value)}
                   />
                   <button className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 rounded-lg text-xs">
                     新建计划
@@ -881,44 +967,258 @@ export default function App() {
                   <button
                     key={p.id}
                     onClick={() => setSelectedPlanId(p.id)}
-                    className={`px-3 py-1.5 rounded-lg text-xs border ${
+                    className={`px-3 py-1.5 rounded-lg text-xs border flex items-center gap-1.5 ${
                       selectedPlanId === p.id
                         ? 'bg-indigo-500/20 border-indigo-400 text-indigo-200'
                         : 'bg-surface-800 border-slate-700 text-slate-300'
                     }`}
                   >
-                    {p.name} ({p.git_ref})
+                    <span>
+                      {p.name} ({p.git_ref}
+                      {p.pr_number ? ` #${p.pr_number}` : ''})
+                    </span>
+                    {statusBadge(p.status)}
                   </button>
                 ))}
               </div>
 
               {planDetail && (
-                <div className="divide-y divide-slate-800 border-t border-slate-800 pt-2">
-                  {planDetail.items.map((item) => (
-                    <div key={item.id} className="py-2.5 flex items-center justify-between gap-3">
-                      <div className="text-xs">
-                        <div className="text-slate-100 font-medium">{item.case_title}</div>
-                        <div className="text-slate-500">
-                          {item.module_path} · {item.kind} · {item.priority}
-                        </div>
+                <div className="space-y-4 border-t border-slate-800 pt-3">
+                  {/* Acceptance counts summary */}
+                  <div className="grid grid-cols-4 gap-2 text-center text-xs">
+                    {[
+                      [
+                        'Pass',
+                        planDetail.items.filter((i) => i.manual_status === 'pass').length,
+                        'text-emerald-300',
+                      ],
+                      [
+                        'Fail',
+                        planDetail.items.filter((i) => i.manual_status === 'fail').length,
+                        'text-rose-300',
+                      ],
+                      [
+                        'Blocked',
+                        planDetail.items.filter((i) => i.manual_status === 'blocked').length,
+                        'text-amber-300',
+                      ],
+                      [
+                        'Pending',
+                        planDetail.items.filter((i) => i.manual_status === 'pending').length,
+                        'text-slate-400',
+                      ],
+                    ].map(([label, cnt, cls]) => (
+                      <div key={label as string} className="bg-surface-800/70 rounded-lg py-1.5">
+                        <span className="text-slate-400 mr-1.5">{label}</span>
+                        <span className={`font-semibold ${cls}`}>{cnt as number}</span>
                       </div>
-                      <div className="flex items-center gap-1">
-                        {(['pass', 'fail', 'blocked', 'pending'] as ManualStatus[]).map((st) => (
-                          <button
-                            key={st}
-                            onClick={() => handleUpdatePlanItem(item, st)}
-                            className={`px-2 py-1 text-[11px] rounded border ${
-                              item.manual_status === st
-                                ? 'bg-indigo-600 border-indigo-400 text-white'
-                                : 'bg-surface-800 border-slate-700 text-slate-400 hover:text-white'
-                            }`}
-                          >
-                            {st}
-                          </button>
-                        ))}
+                    ))}
+                  </div>
+
+                  {/* Inline QA feedback checklist */}
+                  <div className="divide-y divide-slate-800">
+                    {planDetail.items.map((item) => {
+                      const draft = itemDrafts[item.id] || {
+                        assignee: item.assignee || '',
+                        notes: item.notes || '',
+                      };
+                      const dirty =
+                        draft.assignee !== (item.assignee || '') ||
+                        draft.notes !== (item.notes || '');
+                      return (
+                        <div key={item.id} className="py-3 space-y-2">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="text-xs">
+                              <span className="text-slate-100 font-medium">{item.case_title}</span>
+                              <span className="text-slate-500 ml-2">
+                                {item.module_path} · {item.kind} · {item.priority}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1">
+                              {(['pass', 'fail', 'blocked', 'pending'] as ManualStatus[]).map(
+                                (st) => (
+                                  <button
+                                    key={st}
+                                    onClick={() => handleUpdatePlanItem(item, st)}
+                                    className={`px-2 py-1 text-[11px] rounded border ${
+                                      item.manual_status === st
+                                        ? 'bg-indigo-600 border-indigo-400 text-white'
+                                        : 'bg-surface-800 border-slate-700 text-slate-400 hover:text-white'
+                                    }`}
+                                  >
+                                    {st}
+                                  </button>
+                                ),
+                              )}
+                              {(item.manual_status === 'fail' ||
+                                item.manual_status === 'blocked') && (
+                                <button
+                                  onClick={() => handleCreatePlanItemDefect(item)}
+                                  className="ml-1 inline-flex items-center gap-1 px-2 py-1 text-[11px] bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/30 rounded"
+                                >
+                                  <Bug className="w-3 h-3" /> 提 Issue
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Inline assignee + notes feedback row */}
+                          <div className="flex items-center gap-2 text-xs">
+                            <input
+                              className="w-24 bg-surface-800/80 border border-slate-700/80 rounded px-2 py-1 text-slate-200 placeholder:text-slate-500"
+                              placeholder="验收人"
+                              value={draft.assignee}
+                              onChange={(e) =>
+                                setItemDrafts({
+                                  ...itemDrafts,
+                                  [item.id]: { ...draft, assignee: e.target.value },
+                                })
+                              }
+                              onBlur={() => dirty && handleUpdatePlanItem(item, item.manual_status, draft)}
+                            />
+                            <input
+                              className="flex-1 bg-surface-800/80 border border-slate-700/80 rounded px-2.5 py-1 text-slate-200 placeholder:text-slate-500"
+                              placeholder="填写验收备注 / 复现说明（失焦或点击保存自动落库）"
+                              value={draft.notes}
+                              onChange={(e) =>
+                                setItemDrafts({
+                                  ...itemDrafts,
+                                  [item.id]: { ...draft, notes: e.target.value },
+                                })
+                              }
+                              onBlur={() => dirty && handleUpdatePlanItem(item, item.manual_status, draft)}
+                            />
+                            {dirty && (
+                              <button
+                                onClick={() =>
+                                  handleUpdatePlanItem(item, item.manual_status, draft)
+                                }
+                                className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 rounded text-[11px] text-white"
+                              >
+                                保存
+                              </button>
+                            )}
+                          </div>
+
+                          {item.defects && item.defects.length > 0 && (
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {item.defects.map((d) => (
+                                <a
+                                  key={d.id}
+                                  href={d.issue_url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 hover:underline"
+                                >
+                                  <Bug className="w-3 h-3" /> {d.scm_type} #{d.issue_number}
+                                </a>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Publish QA Verdict Panel */}
+                  <div className="bg-surface-950/70 border border-slate-800 rounded-xl p-3.5 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                        <Send className="w-3.5 h-3.5 text-indigo-400" /> 提交验收结论（回写 PR/MR 与飞书）
+                      </span>
+                      <div className="flex items-center gap-3 text-xs text-slate-300">
+                        <label className="inline-flex items-center gap-1 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={publishForm.post_pr_comment}
+                            onChange={(e) =>
+                              setPublishForm({ ...publishForm, post_pr_comment: e.target.checked })
+                            }
+                          />
+                          回写 PR/MR 评论
+                        </label>
+                        <label className="inline-flex items-center gap-1 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={publishForm.notify_feishu}
+                            onChange={(e) =>
+                              setPublishForm({ ...publishForm, notify_feishu: e.target.checked })
+                            }
+                          />
+                          推送飞书卡片
+                        </label>
                       </div>
                     </div>
-                  ))}
+
+                    <div className="flex gap-2 text-xs">
+                      <input
+                        className="w-24 bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono"
+                        placeholder="PR/MR #"
+                        value={publishForm.pr_number}
+                        onChange={(e) =>
+                          setPublishForm({ ...publishForm, pr_number: e.target.value })
+                        }
+                      />
+                      <input
+                        className="flex-1 bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-1.5"
+                        placeholder="填写整体验收总结（如：核心流程通过，可合并发版 / 发现 2 个阻塞项待修复）"
+                        value={publishForm.summary_notes}
+                        onChange={(e) =>
+                          setPublishForm({ ...publishForm, summary_notes: e.target.value })
+                        }
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => handlePublishPlanVerdict('approved')}
+                        className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 rounded-lg text-xs font-medium text-white"
+                      >
+                        ✅ QA Approved（验收通过）
+                      </button>
+                      <button
+                        onClick={() => handlePublishPlanVerdict('changes_requested')}
+                        className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-500 rounded-lg text-xs font-medium text-white"
+                      >
+                        ❌ Changes Requested（打回修改）
+                      </button>
+                    </div>
+
+                    {publishResult && (
+                      <div className="bg-surface-900 border border-slate-800 rounded-lg p-3 space-y-2 text-xs">
+                        <div className="flex items-center justify-between flex-wrap gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="text-slate-300 font-medium">回写结果：</span>
+                            {publishResult.pr_comment_posted && (
+                              <span className="text-emerald-300">✓ PR/MR 评论已发布</span>
+                            )}
+                            {publishResult.pr_comment_error && (
+                              <span className="text-amber-300">
+                                PR 评论跳过/失败: {publishResult.pr_comment_error}
+                              </span>
+                            )}
+                            {publishResult.feishu_sent && (
+                              <span className="text-emerald-300">✓ 飞书卡片已发送</span>
+                            )}
+                            {publishResult.feishu_error && (
+                              <span className="text-amber-300">
+                                飞书未发: {publishResult.feishu_error}
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            onClick={() => handleCopy(publishResult.markdown)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 bg-surface-800 hover:bg-surface-700 border border-slate-700 rounded text-[11px]"
+                          >
+                            <Copy className="w-3 h-3" /> 复制结论 Markdown
+                          </button>
+                        </div>
+                        <pre className="text-[11px] font-mono text-slate-300 bg-surface-950 p-2 rounded overflow-x-auto max-h-40 whitespace-pre-wrap">
+                          {publishResult.markdown}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>

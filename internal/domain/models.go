@@ -98,6 +98,7 @@ type TestPlan struct {
 	Name        string    `json:"name"`
 	Description string    `json:"description"`
 	GitRef      string    `json:"git_ref"`
+	PRNumber    int       `json:"pr_number,omitempty"`
 	Status      string    `json:"status"` // open | passed | failed | archived
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
@@ -114,6 +115,7 @@ type PlanItem struct {
 	ManualStatus ManualStatus `json:"manual_status"`
 	Assignee     string       `json:"assignee"`
 	Notes        string       `json:"notes"`
+	Defects      []DefectLink `json:"defects,omitempty"`
 	UpdatedAt    time.Time    `json:"updated_at"`
 }
 
@@ -221,7 +223,8 @@ type PerfBaseline struct {
 
 type DefectLink struct {
 	ID          string    `json:"id"`
-	ResultID    string    `json:"result_id"`
+	ResultID    string    `json:"result_id,omitempty"`
+	PlanItemID  string    `json:"plan_item_id,omitempty"`
 	SCMType     SCMType   `json:"scm_type"`
 	IssueNumber string    `json:"issue_number"`
 	IssueURL    string    `json:"issue_url"`

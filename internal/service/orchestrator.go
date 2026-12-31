@@ -479,6 +479,214 @@ func (o *Orchestrator) CreateDefectFromResult(ctx context.Context, resultID stri
 	})
 }
 
+// CreateDefectFromPlanItem opens a GitHub/GitLab Issue directly from a failed/blocked manual acceptance item.
+func (o *Orchestrator) CreateDefectFromPlanItem(ctx context.Context, itemID string, customTitle string) (domain.DefectLink, error) {
+	item, err := o.Store.GetPlanItem(ctx, itemID)
+	if err != nil {
+		return domain.DefectLink{}, err
+	}
+	plan, err := o.Store.GetTestPlan(ctx, item.PlanID)
+	if err != nil {
+		return domain.DefectLink{}, err
+	}
+	project, err := o.Store.GetProject(ctx, plan.ProjectID)
+	if err != nil {
+		return domain.DefectLink{}, err
+	}
+	provider, err := o.SCM.ForProject(project)
+	if err != nil {
+		return domain.DefectLink{}, err
+	}
+
+	title := strings.TrimSpace(customTitle)
+	if title == "" {
+		title = fmt.Sprintf("[QA] %s (%s / %s)", item.CaseTitle, plan.Name, plan.GitRef)
+	}
+	var body strings.Builder
+	body.WriteString(fmt.Sprintf("**验收计划**：%s\n**版本/分支**：`%s`\n**模块 / 优先级**：`%s` / `%s`\n**人工状态**：`%s`\n",
+		plan.Name, plan.GitRef, item.ModulePath, item.Priority, item.ManualStatus))
+	if item.Assignee != "" {
+		body.WriteString(fmt.Sprintf("**验收人**：%s\n", item.Assignee))
+	}
+	if plan.PRNumber > 0 {
+		body.WriteString(fmt.Sprintf("**关联 PR/MR**：#%d\n", plan.PRNumber))
+	}
+	if strings.TrimSpace(item.Notes) != "" {
+		body.WriteString(fmt.Sprintf("\n### QA 验收备注\n%s\n", item.Notes))
+	}
+
+	out, err := provider.CreateIssue(ctx, scm.IssueInput{
+		Title:  title,
+		Body:   body.String(),
+		Labels: []string{"bug", "qa-manual", "testpulse"},
+	})
+	if err != nil {
+		return domain.DefectLink{}, err
+	}
+	return o.Store.CreateDefectLink(ctx, domain.DefectLink{
+		PlanItemID:  item.ID,
+		SCMType:     project.SCMType,
+		IssueNumber: out.Number,
+		IssueURL:    out.URL,
+		IssueState:  out.State,
+	})
+}
+
+type PublishPlanRequest struct {
+	Verdict       string `json:"verdict"` // "approved" | "changes_requested"
+	PRNumber      int    `json:"pr_number,omitempty"`
+	SummaryNotes  string `json:"summary_notes,omitempty"`
+	PostPRComment bool   `json:"post_pr_comment"`
+	NotifyFeishu  bool   `json:"notify_feishu"`
+}
+
+type PlanVerdictSummary struct {
+	Total   int `json:"total"`
+	Pass    int `json:"pass"`
+	Fail    int `json:"fail"`
+	Blocked int `json:"blocked"`
+	Pending int `json:"pending"`
+}
+
+type PublishPlanResponse struct {
+	Plan            domain.TestPlan    `json:"plan"`
+	Verdict         string             `json:"verdict"`
+	Summary         PlanVerdictSummary `json:"summary"`
+	PRCommentPosted bool               `json:"pr_comment_posted"`
+	PRCommentError  string             `json:"pr_comment_error,omitempty"`
+	FeishuSent      bool               `json:"feishu_sent"`
+	FeishuError     string             `json:"feishu_error,omitempty"`
+	Markdown        string             `json:"markdown"`
+}
+
+// PublishPlanVerdict summarizes a TestPlan's manual acceptance items, updates plan status,
+// and optionally posts the QA verdict to the PR/MR comment and/or Feishu webhook.
+func (o *Orchestrator) PublishPlanVerdict(ctx context.Context, planID string, req PublishPlanRequest) (PublishPlanResponse, error) {
+	plan, err := o.Store.GetTestPlan(ctx, planID)
+	if err != nil {
+		return PublishPlanResponse{}, err
+	}
+	project, err := o.Store.GetProject(ctx, plan.ProjectID)
+	if err != nil {
+		return PublishPlanResponse{}, err
+	}
+	items, err := o.Store.ListPlanItems(ctx, plan.ID)
+	if err != nil {
+		return PublishPlanResponse{}, err
+	}
+
+	var sum PlanVerdictSummary
+	sum.Total = len(items)
+	var problemItems []domain.PlanItem
+	for _, it := range items {
+		switch it.ManualStatus {
+		case domain.ManualPass:
+			sum.Pass++
+		case domain.ManualFail:
+			sum.Fail++
+			problemItems = append(problemItems, it)
+		case domain.ManualBlocked:
+			sum.Blocked++
+			problemItems = append(problemItems, it)
+		default:
+			sum.Pending++
+		}
+	}
+
+	verdict := strings.ToLower(strings.TrimSpace(req.Verdict))
+	if verdict == "" {
+		if sum.Fail > 0 || sum.Blocked > 0 {
+			verdict = "changes_requested"
+		} else {
+			verdict = "approved"
+		}
+	}
+	planStatus := "passed"
+	if verdict != "approved" {
+		planStatus = "failed"
+	}
+	updatedPlan, err := o.Store.UpdateTestPlanStatus(ctx, plan.ID, planStatus)
+	if err != nil {
+		return PublishPlanResponse{}, err
+	}
+
+	prNum := req.PRNumber
+	if prNum <= 0 {
+		prNum = plan.PRNumber
+	}
+
+	planURL := fmt.Sprintf("%s/#/plans/%s", o.Cfg.PublicURL, plan.ID)
+	md := formatPlanVerdictMarkdown(project, updatedPlan, verdict, sum, problemItems, req.SummaryNotes, planURL)
+
+	resp := PublishPlanResponse{
+		Plan:     updatedPlan,
+		Verdict:  verdict,
+		Summary:  sum,
+		Markdown: md,
+	}
+
+	if req.PostPRComment && prNum > 0 {
+		provider, pErr := o.SCM.ForProject(project)
+		if pErr != nil {
+			resp.PRCommentError = pErr.Error()
+		} else if cErr := provider.PostPRComment(ctx, prNum, md); cErr != nil {
+			resp.PRCommentError = cErr.Error()
+		} else {
+			resp.PRCommentPosted = true
+		}
+	}
+
+	if req.NotifyFeishu {
+		webhook := project.FeishuWebhookURL
+		if webhook == "" {
+			webhook = o.Cfg.FeishuWebhookURL
+		}
+		if webhook == "" {
+			resp.FeishuError = "未配置项目或全局飞书 Webhook"
+		} else if fErr := o.Feishu.SendPlanCard(ctx, webhook, project, updatedPlan, verdict, md, planURL); fErr != nil {
+			resp.FeishuError = fErr.Error()
+		} else {
+			resp.FeishuSent = true
+		}
+	}
+
+	return resp, nil
+}
+
+func formatPlanVerdictMarkdown(project domain.Project, plan domain.TestPlan, verdict string, sum PlanVerdictSummary, problems []domain.PlanItem, summaryNotes, planURL string) string {
+	header := "✅ **QA Approved**"
+	if verdict != "approved" {
+		header = "❌ **Changes Requested**"
+	}
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("### %s — %s / %s (`%s`)\n\n", header, project.Name, plan.Name, plan.GitRef))
+	b.WriteString(fmt.Sprintf("- **验收统计**：通过 **%d** / 失败 **%d** / 阻塞 **%d** / 待测 **%d**（共 %d 条）\n",
+		sum.Pass, sum.Fail, sum.Blocked, sum.Pending, sum.Total))
+	if strings.TrimSpace(summaryNotes) != "" {
+		b.WriteString(fmt.Sprintf("- **QA 总结**：%s\n", strings.TrimSpace(summaryNotes)))
+	}
+	if len(problems) > 0 {
+		b.WriteString("\n#### 失败 / 阻塞项明细\n")
+		for _, it := range problems {
+			line := fmt.Sprintf("- `[%s]` **%s** (`%s`)", strings.ToUpper(string(it.ManualStatus)), it.CaseTitle, it.ModulePath)
+			if it.Assignee != "" {
+				line += fmt.Sprintf(" (@%s)", it.Assignee)
+			}
+			if strings.TrimSpace(it.Notes) != "" {
+				line += fmt.Sprintf(" — %s", strings.TrimSpace(it.Notes))
+			}
+			for _, d := range it.Defects {
+				line += fmt.Sprintf(" [Issue #%s](%s)", d.IssueNumber, d.IssueURL)
+			}
+			b.WriteString(line + "\n")
+		}
+	}
+	if planURL != "" {
+		b.WriteString(fmt.Sprintf("\n[在 TestPulse 查看完整验收清单](%s)\n", planURL))
+	}
+	return b.String()
+}
+
 // IngestJUnit saves an externally executed JUnit XML test report into TestPulse.
 func (o *Orchestrator) IngestJUnit(ctx context.Context, projectID, suiteID, gitRef, commitSHA, triggerSource string, rawXML []byte) (domain.TestRun, error) {
 	if _, err := o.Store.GetProject(ctx, projectID); err != nil {

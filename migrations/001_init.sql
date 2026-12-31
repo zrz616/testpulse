@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS test_plans (
     name        TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     git_ref     TEXT NOT NULL DEFAULT 'main',
+    pr_number   INT NOT NULL DEFAULT 0,
     status      TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'passed', 'failed', 'archived')),
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -115,11 +116,19 @@ CREATE TABLE IF NOT EXISTS perf_baselines (
 
 CREATE TABLE IF NOT EXISTS defect_links (
     id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    result_id    UUID NOT NULL REFERENCES run_results(id) ON DELETE CASCADE,
+    result_id    UUID REFERENCES run_results(id) ON DELETE CASCADE,
+    plan_item_id UUID REFERENCES plan_items(id) ON DELETE CASCADE,
     scm_type     TEXT NOT NULL CHECK (scm_type IN ('github', 'gitlab')),
     issue_number TEXT NOT NULL,
     issue_url    TEXT NOT NULL,
     issue_state  TEXT NOT NULL DEFAULT 'open',
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (result_id IS NOT NULL OR plan_item_id IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS idx_defect_links_result ON defect_links(result_id);
+CREATE INDEX IF NOT EXISTS idx_defect_links_plan_item ON defect_links(plan_item_id);
+
+-- Idempotent upgrades for existing databases
+ALTER TABLE test_plans ADD COLUMN IF NOT EXISTS pr_number INT NOT NULL DEFAULT 0;
+ALTER TABLE defect_links ALTER COLUMN result_id DROP NOT NULL;
+ALTER TABLE defect_links ADD COLUMN IF NOT EXISTS plan_item_id UUID REFERENCES plan_items(id) ON DELETE CASCADE;

@@ -305,10 +305,10 @@ func (s *PostgresStore) CreateTestPlan(ctx context.Context, plan domain.TestPlan
 	defer tx.Rollback(ctx)
 
 	err = tx.QueryRow(ctx, `
-		INSERT INTO test_plans (id, project_id, name, description, git_ref, status)
-		VALUES ($1,$2,$3,$4,$5,$6)
+		INSERT INTO test_plans (id, project_id, name, description, git_ref, pr_number, status)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		RETURNING created_at, updated_at
-	`, plan.ID, plan.ProjectID, plan.Name, plan.Description, plan.GitRef, plan.Status).Scan(&plan.CreatedAt, &plan.UpdatedAt)
+	`, plan.ID, plan.ProjectID, plan.Name, plan.Description, plan.GitRef, plan.PRNumber, plan.Status).Scan(&plan.CreatedAt, &plan.UpdatedAt)
 	if err != nil {
 		return plan, mapPGError(err)
 	}
@@ -332,15 +332,15 @@ func (s *PostgresStore) CreateTestPlan(ctx context.Context, plan domain.TestPlan
 func (s *PostgresStore) GetTestPlan(ctx context.Context, id string) (domain.TestPlan, error) {
 	var p domain.TestPlan
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, project_id, name, description, git_ref, status, created_at, updated_at
+		SELECT id, project_id, name, description, git_ref, pr_number, status, created_at, updated_at
 		FROM test_plans WHERE id=$1
-	`, id).Scan(&p.ID, &p.ProjectID, &p.Name, &p.Description, &p.GitRef, &p.Status, &p.CreatedAt, &p.UpdatedAt)
+	`, id).Scan(&p.ID, &p.ProjectID, &p.Name, &p.Description, &p.GitRef, &p.PRNumber, &p.Status, &p.CreatedAt, &p.UpdatedAt)
 	return p, mapPGError(err)
 }
 
 func (s *PostgresStore) ListTestPlans(ctx context.Context, projectID string) ([]domain.TestPlan, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, project_id, name, description, git_ref, status, created_at, updated_at
+		SELECT id, project_id, name, description, git_ref, pr_number, status, created_at, updated_at
 		FROM test_plans
 		WHERE ($1 = '' OR project_id::text = $1)
 		ORDER BY created_at DESC
@@ -352,7 +352,7 @@ func (s *PostgresStore) ListTestPlans(ctx context.Context, projectID string) ([]
 	out := make([]domain.TestPlan, 0)
 	for rows.Next() {
 		var p domain.TestPlan
-		if err := rows.Scan(&p.ID, &p.ProjectID, &p.Name, &p.Description, &p.GitRef, &p.Status, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.ProjectID, &p.Name, &p.Description, &p.GitRef, &p.PRNumber, &p.Status, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -365,8 +365,8 @@ func (s *PostgresStore) UpdateTestPlanStatus(ctx context.Context, id string, sta
 	err := s.pool.QueryRow(ctx, `
 		UPDATE test_plans SET status=$2, updated_at=NOW()
 		WHERE id=$1
-		RETURNING id, project_id, name, description, git_ref, status, created_at, updated_at
-	`, id, status).Scan(&p.ID, &p.ProjectID, &p.Name, &p.Description, &p.GitRef, &p.Status, &p.CreatedAt, &p.UpdatedAt)
+		RETURNING id, project_id, name, description, git_ref, pr_number, status, created_at, updated_at
+	`, id, status).Scan(&p.ID, &p.ProjectID, &p.Name, &p.Description, &p.GitRef, &p.PRNumber, &p.Status, &p.CreatedAt, &p.UpdatedAt)
 	return p, mapPGError(err)
 }
 
@@ -390,7 +390,28 @@ func (s *PostgresStore) ListPlanItems(ctx context.Context, planID string) ([]dom
 		}
 		out = append(out, item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Defects, _ = s.listDefectLinksByPlanItem(ctx, out[i].ID)
+	}
+	return out, nil
+}
+
+func (s *PostgresStore) GetPlanItem(ctx context.Context, itemID string) (domain.PlanItem, error) {
+	var item domain.PlanItem
+	err := s.pool.QueryRow(ctx, `
+		SELECT pi.id, pi.plan_id, pi.case_id, tc.title, tc.module_path, tc.kind, tc.priority, pi.manual_status, pi.assignee, pi.notes, pi.updated_at
+		FROM plan_items pi
+		JOIN test_cases tc ON tc.id = pi.case_id
+		WHERE pi.id = $1
+	`, itemID).Scan(&item.ID, &item.PlanID, &item.CaseID, &item.CaseTitle, &item.ModulePath, &item.Kind, &item.Priority, &item.ManualStatus, &item.Assignee, &item.Notes, &item.UpdatedAt)
+	if err != nil {
+		return item, mapPGError(err)
+	}
+	item.Defects, _ = s.listDefectLinksByPlanItem(ctx, item.ID)
+	return item, nil
 }
 
 func (s *PostgresStore) UpdatePlanItem(ctx context.Context, itemID string, status domain.ManualStatus, assignee, notes string) (domain.PlanItem, error) {
@@ -401,7 +422,10 @@ func (s *PostgresStore) UpdatePlanItem(ctx context.Context, itemID string, statu
 		WHERE id=$1
 		RETURNING id, plan_id, case_id, manual_status, assignee, notes, updated_at
 	`, itemID, status, assignee, notes).Scan(&item.ID, &item.PlanID, &item.CaseID, &item.ManualStatus, &item.Assignee, &item.Notes, &item.UpdatedAt)
-	return item, mapPGError(err)
+	if err != nil {
+		return item, mapPGError(err)
+	}
+	return s.GetPlanItem(ctx, itemID)
 }
 
 func (s *PostgresStore) CreateTestRun(ctx context.Context, run domain.TestRun) (domain.TestRun, error) {
@@ -565,7 +589,7 @@ func (s *PostgresStore) GetRunResult(ctx context.Context, resultID string) (doma
 
 func (s *PostgresStore) listDefectLinks(ctx context.Context, resultID string) ([]domain.DefectLink, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, result_id, scm_type, issue_number, issue_url, issue_state, created_at
+		SELECT id, COALESCE(result_id::text,''), COALESCE(plan_item_id::text,''), scm_type, issue_number, issue_url, issue_state, created_at
 		FROM defect_links WHERE result_id=$1 ORDER BY created_at DESC
 	`, resultID)
 	if err != nil {
@@ -575,7 +599,27 @@ func (s *PostgresStore) listDefectLinks(ctx context.Context, resultID string) ([
 	out := make([]domain.DefectLink, 0)
 	for rows.Next() {
 		var d domain.DefectLink
-		if err := rows.Scan(&d.ID, &d.ResultID, &d.SCMType, &d.IssueNumber, &d.IssueURL, &d.IssueState, &d.CreatedAt); err != nil {
+		if err := rows.Scan(&d.ID, &d.ResultID, &d.PlanItemID, &d.SCMType, &d.IssueNumber, &d.IssueURL, &d.IssueState, &d.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) listDefectLinksByPlanItem(ctx context.Context, planItemID string) ([]domain.DefectLink, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, COALESCE(result_id::text,''), COALESCE(plan_item_id::text,''), scm_type, issue_number, issue_url, issue_state, created_at
+		FROM defect_links WHERE plan_item_id=$1 ORDER BY created_at DESC
+	`, planItemID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.DefectLink, 0)
+	for rows.Next() {
+		var d domain.DefectLink
+		if err := rows.Scan(&d.ID, &d.ResultID, &d.PlanItemID, &d.SCMType, &d.IssueNumber, &d.IssueURL, &d.IssueState, &d.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -643,10 +687,10 @@ func (s *PostgresStore) CreateDefectLink(ctx context.Context, link domain.Defect
 		link.IssueState = "open"
 	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO defect_links (id, result_id, scm_type, issue_number, issue_url, issue_state)
-		VALUES ($1,$2,$3,$4,$5,$6)
+		INSERT INTO defect_links (id, result_id, plan_item_id, scm_type, issue_number, issue_url, issue_state)
+		VALUES ($1,NULLIF($2,'')::uuid,NULLIF($3,'')::uuid,$4,$5,$6,$7)
 		RETURNING created_at
-	`, link.ID, link.ResultID, link.SCMType, link.IssueNumber, link.IssueURL, link.IssueState).Scan(&link.CreatedAt)
+	`, link.ID, link.ResultID, link.PlanItemID, link.SCMType, link.IssueNumber, link.IssueURL, link.IssueState).Scan(&link.CreatedAt)
 	return link, mapPGError(err)
 }
 

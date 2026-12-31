@@ -348,10 +348,36 @@ func (s *MemoryStore) ListPlanItems(_ context.Context, planID string) ([]domain.
 			item.Kind = tc.Kind
 			item.Priority = tc.Priority
 		}
+		for _, d := range s.defects {
+			if d.PlanItemID == item.ID {
+				item.Defects = append(item.Defects, d)
+			}
+		}
 		out = append(out, item)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ModulePath+out[i].CaseTitle < out[j].ModulePath+out[j].CaseTitle })
 	return out, nil
+}
+
+func (s *MemoryStore) GetPlanItem(_ context.Context, itemID string) (domain.PlanItem, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	item, ok := s.planItems[itemID]
+	if !ok {
+		return domain.PlanItem{}, ErrNotFound
+	}
+	if tc, ok := s.testCases[item.CaseID]; ok {
+		item.CaseTitle = tc.Title
+		item.ModulePath = tc.ModulePath
+		item.Kind = tc.Kind
+		item.Priority = tc.Priority
+	}
+	for _, d := range s.defects {
+		if d.PlanItemID == item.ID {
+			item.Defects = append(item.Defects, d)
+		}
+	}
+	return item, nil
 }
 
 func (s *MemoryStore) UpdatePlanItem(_ context.Context, itemID string, status domain.ManualStatus, assignee, notes string) (domain.PlanItem, error) {
@@ -371,6 +397,11 @@ func (s *MemoryStore) UpdatePlanItem(_ context.Context, itemID string, status do
 		item.ModulePath = tc.ModulePath
 		item.Kind = tc.Kind
 		item.Priority = tc.Priority
+	}
+	for _, d := range s.defects {
+		if d.PlanItemID == item.ID {
+			item.Defects = append(item.Defects, d)
+		}
 	}
 	return item, nil
 }

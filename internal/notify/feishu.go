@@ -114,6 +114,78 @@ func BuildFeishuCardPayload(project domain.Project, run domain.TestRun, reportUR
 	}
 }
 
+func (n *FeishuNotifier) SendPlanCard(ctx context.Context, webhookURL string, project domain.Project, plan domain.TestPlan, verdict string, markdownBody string, planURL string) error {
+	if strings.TrimSpace(webhookURL) == "" {
+		return nil
+	}
+	payload := BuildFeishuPlanCardPayload(project, plan, verdict, markdownBody, planURL)
+	return n.postCard(ctx, webhookURL, payload)
+}
+
+func (n *FeishuNotifier) postCard(ctx context.Context, webhookURL string, payload map[string]any) error {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := n.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return fmt.Errorf("feishu webhook HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
+
+func BuildFeishuPlanCardPayload(project domain.Project, plan domain.TestPlan, verdict string, markdownBody string, planURL string) map[string]any {
+	template := "green"
+	badge := "✅ QA Approved"
+	if verdict != "approved" {
+		template = "red"
+		badge = "❌ Changes Requested"
+	}
+	title := fmt.Sprintf("%s · %s / %s", badge, project.Name, plan.Name)
+	elements := []any{
+		map[string]any{
+			"tag":     "markdown",
+			"content": markdownBody,
+		},
+	}
+	if planURL != "" {
+		elements = append(elements, map[string]any{
+			"tag": "action",
+			"actions": []any{
+				map[string]any{
+					"tag":  "button",
+					"type": "primary",
+					"text": map[string]any{"tag": "plain_text", "content": "查看验收计划详情"},
+					"url":  planURL,
+				},
+			},
+		})
+	}
+	return map[string]any{
+		"msg_type": "interactive",
+		"card": map[string]any{
+			"header": map[string]any{
+				"template": template,
+				"title": map[string]any{
+					"tag":     "plain_text",
+					"content": title,
+				},
+			},
+			"elements": elements,
+		},
+	}
+}
+
 func shortSHA(sha string) string {
 	if len(sha) > 7 {
 		return "(`" + sha[:7] + "`)"

@@ -43,6 +43,7 @@ type Store interface {
 	ListTestPlans(ctx context.Context, projectID string) ([]domain.TestPlan, error)
 	UpdateTestPlanStatus(ctx context.Context, id string, status string) (domain.TestPlan, error)
 	ListPlanItems(ctx context.Context, planID string) ([]domain.PlanItem, error)
+	GetPlanItem(ctx context.Context, itemID string) (domain.PlanItem, error)
 	UpdatePlanItem(ctx context.Context, itemID string, status domain.ManualStatus, assignee, notes string) (domain.PlanItem, error)
 
 	// Test Runs & Results

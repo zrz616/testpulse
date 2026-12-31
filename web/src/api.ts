@@ -5,6 +5,7 @@ import type {
   ManualStatus,
   PlanItem,
   Project,
+  PublishPlanResponse,
   RunResult,
   TestCase,
   TestPlan,
@@ -65,7 +66,13 @@ export const api = {
     request<TestPlan[]>(`/api/v1/projects/${projectId}/plans`),
   createPlan: (
     projectId: string,
-    body: { name: string; description: string; git_ref: string; case_ids: string[] },
+    body: {
+      name: string;
+      description: string;
+      git_ref: string;
+      pr_number?: number;
+      case_ids: string[];
+    },
   ) =>
     request<TestPlan>(`/api/v1/projects/${projectId}/plans`, {
       method: 'POST',
@@ -79,6 +86,25 @@ export const api = {
   ) =>
     request<PlanItem>(`/api/v1/plan-items/${itemId}`, {
       method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  createPlanItemDefect: (itemId: string, title = '') =>
+    request<DefectLink>(`/api/v1/plan-items/${itemId}/defect`, {
+      method: 'POST',
+      body: JSON.stringify({ title }),
+    }),
+  publishPlanVerdict: (
+    planId: string,
+    body: {
+      verdict: 'approved' | 'changes_requested';
+      pr_number?: number;
+      summary_notes?: string;
+      post_pr_comment: boolean;
+      notify_feishu: boolean;
+    },
+  ) =>
+    request<PublishPlanResponse>(`/api/v1/plans/${planId}/publish`, {
+      method: 'POST',
       body: JSON.stringify(body),
     }),
 
