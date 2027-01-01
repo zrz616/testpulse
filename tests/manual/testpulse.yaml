@@ -1,0 +1,21 @@
+module: Git-Native 手工用例与验收
+cases:
+  - id: sync-git-manual-yaml
+    title: 用例库支持按分支从 Git 同步 tests/manual/*.yaml
+    priority: P0
+    tags: [git-native, manual, smoke]
+    steps:
+      - action: 进入「用例与验收 → 用例库」，填写分支名并点击「从 Git 同步 YAML」
+        expected: 成功同步仓库中的自动化套件与 Git YAML 手工用例，并显示 Git YAML 来源路径标签
+      - action: 再次点击同步同一分支
+        expected: 原有 Git YAML 用例就地更新不重复，Web 手工新建的临时用例不受影响
+
+  - id: plan-branch-snapshot
+    title: 新建验收计划勾选「从目标分支拉取 YAML」固化分支快照
+    priority: P0
+    tags: [git-native, acceptance]
+    steps:
+      - action: 点击「新建验收计划」，填写目标分支并勾选「从目标分支拉取 tests/manual/*.yaml」
+        expected: 即使本地用例库为空也可成功创建验收计划，并完整展示该分支 YAML 中的验证步骤
+      - action: 对失败条目填写备注、点击「提 Issue」并提交验收结论
+        expected: Issue 正文包含 Git YAML 来源路径与步骤明细，结论卡片可推送至飞书与 PR 评论

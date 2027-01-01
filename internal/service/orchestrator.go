@@ -132,35 +132,105 @@ func (o *Orchestrator) CancelRun(ctx context.Context, runID string) (domain.Test
 	return run, nil
 }
 
-// SyncManifest fetches .testops.yaml from the project's repository and upserts automated test cases.
-func (o *Orchestrator) SyncManifest(ctx context.Context, projectID, ref string) (*domain.Manifest, int, error) {
+type SyncResult struct {
+	Manifest        *domain.Manifest `json:"manifest,omitempty"`
+	GitRef          string           `json:"git_ref"`
+	SyncedAutomated int              `json:"synced_automated"`
+	SyncedManual    int              `json:"synced_manual"`
+	SyncedCases     int              `json:"synced_cases"`
+}
+
+// SyncManifest syncs .testops.yaml automated suites AND tests/manual/*.yaml manual cases from a Git ref.
+func (o *Orchestrator) SyncManifest(ctx context.Context, projectID, ref string) (SyncResult, error) {
 	project, err := o.Store.GetProject(ctx, projectID)
 	if err != nil {
-		return nil, 0, err
+		return SyncResult{}, err
 	}
 	if ref == "" {
 		ref = project.DefaultBranch
 	}
+	if ref == "" {
+		ref = "main"
+	}
+
+	res := SyncResult{GitRef: ref}
+	workDir, cleanup, wsErr := o.prepareWorkspace(ctx, project, ref)
+	if wsErr == nil {
+		defer cleanup()
+
+		var manifest *domain.Manifest
+		manifestRaw, readErr := os.ReadFile(filepath.Join(workDir, ".testops.yaml"))
+		if readErr == nil {
+			m, pErr := domain.ParseManifest(manifestRaw)
+			if pErr != nil {
+				return SyncResult{}, pErr
+			}
+			manifest = m
+			res.Manifest = manifest
+			for _, suite := range manifest.Suites {
+				src := suite.Path
+				if src == "" {
+					src = suite.Script
+				}
+				if _, uErr := o.Store.UpsertAutomatedCase(ctx, domain.TestCase{
+					ProjectID:  project.ID,
+					ModulePath: string(suite.Type),
+					Title:      suite.Name,
+					Kind:       "automated",
+					SourcePath: src,
+					SuiteID:    suite.ID,
+					Priority:   "P1",
+					Tags:       suite.Tags,
+				}); uErr == nil {
+					res.SyncedAutomated++
+				}
+			}
+		} else if !os.IsNotExist(readErr) {
+			return SyncResult{}, fmt.Errorf("read .testops.yaml: %w", readErr)
+		}
+
+		manualPath := "tests/manual"
+		if manifest != nil && strings.TrimSpace(manifest.ManualPath) != "" {
+			manualPath = manifest.ManualPath
+		}
+		manualCases, mErr := domain.LoadManualCasesFromDir(workDir, manualPath)
+		if mErr != nil {
+			return SyncResult{}, mErr
+		}
+		for _, mc := range manualCases {
+			mc.ProjectID = project.ID
+			if _, uErr := o.Store.UpsertGitManualCase(ctx, mc); uErr == nil {
+				res.SyncedManual++
+			}
+		}
+
+		if manifest == nil && len(manualCases) == 0 {
+			return SyncResult{}, fmt.Errorf("ref %q contains neither .testops.yaml nor %s/*.yaml", ref, manualPath)
+		}
+		res.SyncedCases = res.SyncedAutomated + res.SyncedManual
+		return res, nil
+	}
+
+	// Fallback: fetch only .testops.yaml via SCM API if git clone is unavailable.
 	provider, err := o.SCM.ForProject(project)
 	if err != nil {
-		return nil, 0, err
+		return SyncResult{}, fmt.Errorf("sync workspace failed (%v) and scm provider unavailable: %w", wsErr, err)
 	}
 	raw, err := provider.FetchFile(ctx, ref, ".testops.yaml")
 	if err != nil {
-		return nil, 0, fmt.Errorf("fetch .testops.yaml: %w", err)
+		return SyncResult{}, fmt.Errorf("sync workspace failed (%v) and fetch .testops.yaml failed: %w", wsErr, err)
 	}
 	manifest, err := domain.ParseManifest(raw)
 	if err != nil {
-		return nil, 0, err
+		return SyncResult{}, err
 	}
-
-	synced := 0
+	res.Manifest = manifest
 	for _, suite := range manifest.Suites {
 		src := suite.Path
 		if src == "" {
 			src = suite.Script
 		}
-		_, err := o.Store.UpsertAutomatedCase(ctx, domain.TestCase{
+		if _, uErr := o.Store.UpsertAutomatedCase(ctx, domain.TestCase{
 			ProjectID:  project.ID,
 			ModulePath: string(suite.Type),
 			Title:      suite.Name,
@@ -169,12 +239,98 @@ func (o *Orchestrator) SyncManifest(ctx context.Context, projectID, ref string) 
 			SuiteID:    suite.ID,
 			Priority:   "P1",
 			Tags:       suite.Tags,
-		})
-		if err == nil {
-			synced++
+		}); uErr == nil {
+			res.SyncedAutomated++
 		}
 	}
-	return manifest, synced, nil
+	res.SyncedCases = res.SyncedAutomated
+	return res, nil
+}
+
+type CreatePlanRequest struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	GitRef      string   `json:"git_ref"`
+	PRNumber    int      `json:"pr_number"`
+	CaseIDs     []string `json:"case_ids"`
+	SyncFromGit bool     `json:"sync_from_git"`
+}
+
+// CreatePlan creates a TestPlan with per-item case snapshots; when SyncFromGit is true,
+// it checks out req.GitRef and snapshots tests/manual/*.yaml from that exact branch/tag.
+func (o *Orchestrator) CreatePlan(ctx context.Context, projectID string, req CreatePlanRequest) (domain.TestPlan, error) {
+	project, err := o.Store.GetProject(ctx, projectID)
+	if err != nil {
+		return domain.TestPlan{}, err
+	}
+	gitRef := strings.TrimSpace(req.GitRef)
+	if gitRef == "" {
+		gitRef = project.DefaultBranch
+	}
+	if gitRef == "" {
+		gitRef = "main"
+	}
+
+	snapshots := make([]domain.TestCase, 0, len(req.CaseIDs))
+	seen := make(map[string]struct{})
+
+	if req.SyncFromGit {
+		workDir, cleanup, err := o.prepareWorkspace(ctx, project, gitRef)
+		if err != nil {
+			return domain.TestPlan{}, fmt.Errorf("checkout %s for manual YAML cases: %w", gitRef, err)
+		}
+		defer cleanup()
+
+		manualPath := "tests/manual"
+		if raw, rErr := os.ReadFile(filepath.Join(workDir, ".testops.yaml")); rErr == nil {
+			if m, pErr := domain.ParseManifest(raw); pErr == nil && strings.TrimSpace(m.ManualPath) != "" {
+				manualPath = m.ManualPath
+			}
+		}
+		manualCases, err := domain.LoadManualCasesFromDir(workDir, manualPath)
+		if err != nil {
+			return domain.TestPlan{}, err
+		}
+		for _, mc := range manualCases {
+			mc.ProjectID = project.ID
+			upserted, err := o.Store.UpsertGitManualCase(ctx, mc)
+			if err != nil {
+				return domain.TestPlan{}, err
+			}
+			if _, dup := seen[upserted.ID]; !dup {
+				seen[upserted.ID] = struct{}{}
+				snapshots = append(snapshots, upserted)
+			}
+		}
+	}
+
+	if len(req.CaseIDs) > 0 {
+		allCases, err := o.Store.ListTestCases(ctx, project.ID)
+		if err != nil {
+			return domain.TestPlan{}, err
+		}
+		byID := make(map[string]domain.TestCase, len(allCases))
+		for _, tc := range allCases {
+			byID[tc.ID] = tc
+		}
+		for _, cid := range req.CaseIDs {
+			if _, dup := seen[cid]; dup {
+				continue
+			}
+			if tc, ok := byID[cid]; ok {
+				seen[cid] = struct{}{}
+				snapshots = append(snapshots, tc)
+			}
+		}
+	}
+
+	return o.Store.CreateTestPlanWithSnapshots(ctx, domain.TestPlan{
+		ProjectID:   project.ID,
+		Name:        req.Name,
+		Description: req.Description,
+		GitRef:      gitRef,
+		PRNumber:    req.PRNumber,
+	}, snapshots)
 }
 
 // TriggerRun creates a TestRun record and launches execution (sync or async).
@@ -548,11 +704,20 @@ func (o *Orchestrator) CreateDefectFromPlanItem(ctx context.Context, itemID stri
 	var body strings.Builder
 	body.WriteString(fmt.Sprintf("**验收计划**：%s\n**版本/分支**：`%s`\n**模块 / 优先级**：`%s` / `%s`\n**人工状态**：`%s`\n",
 		plan.Name, plan.GitRef, item.ModulePath, item.Priority, item.ManualStatus))
+	if item.SourcePath != "" {
+		body.WriteString(fmt.Sprintf("**用例来源（Git YAML）**：`%s`\n", item.SourcePath))
+	}
 	if item.Assignee != "" {
 		body.WriteString(fmt.Sprintf("**验收人**：%s\n", item.Assignee))
 	}
 	if plan.PRNumber > 0 {
 		body.WriteString(fmt.Sprintf("**关联 PR/MR**：#%d\n", plan.PRNumber))
+	}
+	if len(item.Steps) > 0 {
+		body.WriteString("\n### 验证步骤\n")
+		for i, st := range item.Steps {
+			body.WriteString(fmt.Sprintf("%d. %s → 预期：%s\n", i+1, st.Action, st.Expected))
+		}
 	}
 	if strings.TrimSpace(item.Notes) != "" {
 		body.WriteString(fmt.Sprintf("\n### QA 验收备注\n%s\n", item.Notes))

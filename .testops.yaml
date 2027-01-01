@@ -1,0 +1,9 @@
+version: 1
+manual_path: tests/manual
+suites:
+  - id: smoke-api
+    name: TestPulse Health & API 冒烟
+    type: hurl
+    path: tests/api/smoke
+    tags: [pr, postsync, smoke]
+    timeout: 60s

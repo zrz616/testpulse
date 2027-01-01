@@ -73,8 +73,8 @@ type Environment struct {
 }
 
 type ManualStep struct {
-	Action   string `json:"action"`
-	Expected string `json:"expected"`
+	Action   string `json:"action" yaml:"action"`
+	Expected string `json:"expected" yaml:"expected"`
 }
 
 type TestCase struct {
@@ -111,7 +111,9 @@ type PlanItem struct {
 	CaseTitle    string       `json:"case_title,omitempty"`
 	ModulePath   string       `json:"module_path,omitempty"`
 	Kind         string       `json:"kind,omitempty"`
+	SourcePath   string       `json:"source_path,omitempty"`
 	Priority     string       `json:"priority,omitempty"`
+	Steps        []ManualStep `json:"steps,omitempty"`
 	ManualStatus ManualStatus `json:"manual_status"`
 	Assignee     string       `json:"assignee"`
 	Notes        string       `json:"notes"`

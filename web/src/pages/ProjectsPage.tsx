@@ -18,6 +18,7 @@ import { ActionButton, Drawer } from '../components/ui';
 import type { Environment, Project, SCMType } from '../types';
 
 const SAMPLE_MANIFEST = `version: 1
+manual_path: tests/manual # 可选，自动扫描该目录下 *.yaml 手工用例
 suites:
   - id: smoke-api
     name: API 冒烟测试
@@ -218,7 +219,9 @@ export function ProjectsPage({
     try {
       const res = await api.syncManifest(selectedProjectId);
       await onReloadProject(selectedProjectId);
-      onNotify(`已同步 .testops.yaml，更新 ${res.synced_cases} 条自动化套件`);
+      onNotify(
+        `已同步 ${res.git_ref || '默认分支'}：自动化套件 ${res.synced_automated} 条，Git YAML 手工用例 ${res.synced_manual} 条`,
+      );
     } catch (err) {
       onNotify(`同步失败: ${(err as Error).message}`);
     } finally {

@@ -89,7 +89,13 @@ export const api = {
   deleteProject: (id: string) =>
     request<void>(`/api/v1/projects/${id}`, { method: 'DELETE' }),
   syncManifest: (projectId: string, ref = '') =>
-    request<{ manifest: unknown; synced_cases: number }>(
+    request<{
+      manifest?: unknown;
+      git_ref: string;
+      synced_automated: number;
+      synced_manual: number;
+      synced_cases: number;
+    }>(
       `/api/v1/projects/${projectId}/sync${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`,
       { method: 'POST' },
     ),
@@ -134,6 +140,7 @@ export const api = {
       git_ref: string;
       pr_number?: number;
       case_ids: string[];
+      sync_from_git?: boolean;
     },
   ) =>
     request<TestPlan>(`/api/v1/projects/${projectId}/plans`, {

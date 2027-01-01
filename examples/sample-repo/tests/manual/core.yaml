@@ -1,0 +1,18 @@
+module: 核心业务流程
+cases:
+  - id: health-check-ui
+    title: 服务启动后管理台首页可正常访问
+    priority: P0
+    tags: [smoke, release]
+    steps:
+      - action: 打开目标环境首页并刷新
+        expected: 页面 2 秒内渲染完成，无控制台报错与 5xx 请求
+  - id: order-create-validation
+    title: 创建订单表单字段校验与提交
+    priority: P1
+    tags: [orders, pr]
+    steps:
+      - action: 留空必填项直接点击提交
+        expected: 表单阻止提交并高亮缺失字段提示
+      - action: 填写合法参数后提交
+        expected: 创建成功且列表立即展示新记录

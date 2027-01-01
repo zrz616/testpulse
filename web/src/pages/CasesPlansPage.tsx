@@ -1,5 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Bug, ClipboardCheck, Copy, ListChecks, Pencil, Plus, Send, Trash2 } from 'lucide-react';
+import {
+  Bug,
+  ClipboardCheck,
+  Copy,
+  FileCode2,
+  GitBranch,
+  ListChecks,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Send,
+  Trash2,
+} from 'lucide-react';
 import { api } from '../api';
 import { ActionButton, Drawer, NoProjectEmptyState, StatusBadge } from '../components/ui';
 import type {
@@ -10,6 +22,18 @@ import type {
   TestCase,
   TestPlan,
 } from '../types';
+
+const SAMPLE_MANUAL_YAML = `module: 认证与权限
+cases:
+  - id: login-invalid-pwd
+    title: 错误密码登录应返回明确提示
+    priority: P0
+    tags: [auth, smoke]
+    steps:
+      - action: 在登录页输入正确账号和错误密码后点击提交
+        expected: 页面提示「用户名或密码错误」，不出现 500 报错
+      - action: 连续输错 5 次密码
+        expected: 触发限流提示，防止暴力破解`;
 
 const MANUAL_STATUS_OPTIONS: { value: ManualStatus; label: string; activeCls: string }[] = [
   { value: 'pass', label: '通过', activeCls: 'bg-emerald-600 border-emerald-400 text-white' },
@@ -74,13 +98,19 @@ export function CasesPlansPage({
   });
   const [savingCase, setSavingCase] = useState(false);
 
-  // Create Plan Drawer with selectable case subset
+  // Git YAML sync bar in Case Catalog
+  const [syncRef, setSyncRef] = useState('main');
+  const [syncingGit, setSyncingGit] = useState(false);
+  const [showYamlGuide, setShowYamlGuide] = useState(false);
+
+  // Create Plan Drawer with selectable case subset + Git branch sync
   const [planDrawerOpen, setPlanDrawerOpen] = useState(false);
   const [planForm, setPlanForm] = useState({
     name: '',
     git_ref: 'main',
     pr_number: '',
     description: '',
+    sync_from_git: false,
     selectedCaseIds: [] as string[],
   });
   const [savingPlan, setSavingPlan] = useState(false);
@@ -146,19 +176,32 @@ export function CasesPlansPage({
   };
 
   const openCreatePlan = () => {
-    if (cases.length === 0) {
-      onNotify('当前项目还没有用例，先新建至少一条用例吧');
-      openCreateCase();
-      return;
-    }
+    const hasGitManual = cases.some((c) => c.kind === 'manual' && !!c.source_path);
     setPlanForm({
       name: '',
       git_ref: 'main',
       pr_number: '',
       description: '',
-      selectedCaseIds: cases.map((c) => c.id),
+      sync_from_git: cases.length === 0 || hasGitManual,
+      selectedCaseIds: cases.filter((c) => !c.source_path || !hasGitManual).map((c) => c.id),
     });
     setPlanDrawerOpen(true);
+  };
+
+  const handleSyncGitCases = async () => {
+    if (!selectedProjectId) return;
+    setSyncingGit(true);
+    try {
+      const res = await api.syncManifest(selectedProjectId, syncRef.trim());
+      await onReloadProject(selectedProjectId);
+      onNotify(
+        `已从分支 ${res.git_ref} 同步：Git YAML 手工用例 ${res.synced_manual} 条，自动化套件 ${res.synced_automated} 条`,
+      );
+    } catch (err) {
+      onNotify(`从 Git 同步失败: ${(err as Error).message}`);
+    } finally {
+      setSyncingGit(false);
+    }
   };
 
   const handleSaveCase = async (e: React.FormEvent) => {
@@ -212,12 +255,17 @@ export function CasesPlansPage({
         git_ref: planForm.git_ref || 'main',
         pr_number: planForm.pr_number ? Number(planForm.pr_number) : 0,
         case_ids: planForm.selectedCaseIds,
+        sync_from_git: planForm.sync_from_git,
       });
       setPlanDrawerOpen(false);
       await onReloadProject(selectedProjectId);
       onSelectPlan(plan.id);
       setSubTab('plans');
-      onNotify(`已创建验收计划「${plan.name}」（关联 ${planForm.selectedCaseIds.length} 条用例）`);
+      onNotify(
+        planForm.sync_from_git
+          ? `已从分支 ${plan.git_ref} 拉取 YAML 用例快照并创建验收计划「${plan.name}」`
+          : `已创建验收计划「${plan.name}」（关联 ${planForm.selectedCaseIds.length} 条用例）`,
+      );
     } catch (err) {
       onNotify((err as Error).message);
     } finally {
@@ -455,6 +503,9 @@ export function CasesPlansPage({
                         draft.assignee !== (item.assignee || '') ||
                         draft.notes !== (item.notes || '');
                       const fullCase = caseById.get(item.case_id);
+                      const steps =
+                        item.steps && item.steps.length > 0 ? item.steps : fullCase?.steps;
+                      const sourcePath = item.source_path || fullCase?.source_path;
                       return (
                         <div key={item.id} className="py-4 space-y-2.5">
                           <div className="flex items-start justify-between gap-4 flex-wrap">
@@ -469,10 +520,18 @@ export function CasesPlansPage({
                                 <span className="text-sm font-medium text-white">
                                   {item.case_title}
                                 </span>
+                                {sourcePath && item.kind === 'manual' && (
+                                  <span
+                                    title={`来自 Git YAML 快照：${sourcePath}`}
+                                    className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono"
+                                  >
+                                    <GitBranch className="w-2.5 h-2.5" /> {sourcePath}
+                                  </span>
+                                )}
                               </div>
-                              {fullCase?.steps && fullCase.steps.length > 0 && (
+                              {steps && steps.length > 0 && (
                                 <div className="text-xs text-slate-400 pl-2 border-l-2 border-slate-800 space-y-0.5">
-                                  {fullCase.steps.map((s, idx) => (
+                                  {steps.map((s, idx) => (
                                     <div key={idx}>
                                       <span className="text-slate-500">{idx + 1}.</span> {s.action}{' '}
                                       <span className="text-emerald-400/80">→ 预期：{s.expected}</span>
@@ -690,72 +749,148 @@ export function CasesPlansPage({
 
       {/* Sub-tab 2: Test Case Catalog (Full Width) */}
       {subTab === 'cases' && (
-        <div className="bg-surface-900 border border-slate-800 rounded-xl overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between text-sm">
-            <span className="font-medium text-white">全部测试用例 ({cases.length})</span>
-            <span className="text-xs text-slate-500">包含手工用例与仓库同步的自动化套件</span>
-          </div>
-          <div className="divide-y divide-slate-800">
-            {cases.map((tc) => (
-              <div
-                key={tc.id}
-                className="px-4 py-3.5 flex items-start justify-between gap-4 hover:bg-surface-800/30"
-              >
-                <div className="space-y-1 min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-xs font-mono text-indigo-400">{tc.priority}</span>
-                    <span className="text-xs px-1.5 py-0.5 rounded bg-surface-800 text-slate-400">
-                      {tc.module_path}
-                    </span>
-                    <span className="text-sm font-medium text-white">{tc.title}</span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface-800 border border-slate-700 text-slate-400">
-                      {tc.kind === 'manual' ? '手工' : '仓库自动化'}
-                    </span>
-                  </div>
-                  {tc.steps && tc.steps.length > 0 && (
-                    <div className="text-xs text-slate-400 pl-2 border-l-2 border-slate-800 space-y-0.5">
-                      {tc.steps.map((s, idx) => (
-                        <div key={idx}>
-                          {idx + 1}. {s.action} → <span className="text-emerald-400/80">{s.expected}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+        <div className="space-y-3">
+          <div className="bg-surface-900 border border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-3 flex-wrap text-sm">
+              <div>
+                <span className="font-medium text-white">全部测试用例 ({cases.length})</span>
+                <span className="ml-2 text-xs text-slate-500">
+                  支持 Git 仓库 <code className="text-slate-300">tests/manual/*.yaml</code> 与 Web 临时手工用例共存
+                </span>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 bg-surface-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
+                  <GitBranch className="w-3.5 h-3.5 text-emerald-400" />
+                  <input
+                    className="w-28 bg-transparent text-slate-200 font-mono focus:outline-none"
+                    placeholder="分支/Tag"
+                    value={syncRef}
+                    onChange={(e) => setSyncRef(e.target.value)}
+                  />
                 </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  {tc.kind === 'manual' && (
-                    <ActionButton variant="ghost" size="xs" onClick={() => openEditCase(tc)}>
-                      <Pencil className="w-3 h-3" /> 编辑
-                    </ActionButton>
-                  )}
+                <ActionButton
+                  variant="primary"
+                  size="xs"
+                  loading={syncingGit}
+                  onClick={handleSyncGitCases}
+                >
+                  <RefreshCw className="w-3 h-3" /> 从 Git 同步 YAML
+                </ActionButton>
+                <ActionButton
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => setShowYamlGuide((v) => !v)}
+                >
+                  <FileCode2 className="w-3 h-3" /> {showYamlGuide ? '收起模板' : 'YAML 模板'}
+                </ActionButton>
+              </div>
+            </div>
+
+            {showYamlGuide && (
+              <div className="px-4 py-3 bg-surface-950/80 border-b border-slate-800 space-y-2 text-xs">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <span className="text-slate-300">
+                    在业务仓库新增 <code className="text-emerald-300">tests/manual/auth.yaml</code>
+                    （可在 <code className="text-slate-200">.testops.yaml</code> 中用{' '}
+                    <code className="text-slate-200">manual_path</code> 自定义目录），提交 PR 后即可按分支同步与生成验收快照：
+                  </span>
                   <ActionButton
                     variant="ghost"
                     size="xs"
-                    onClick={() =>
-                      onAskConfirm(
-                        `删除用例「${tc.title}」`,
-                        '删除后将从用例库和关联的验收计划中移除。',
-                        async () => {
-                          await api.deleteCase(tc.id);
-                          await onReloadProject(selectedProjectId);
-                          onNotify('已删除用例');
-                        },
-                      )
-                    }
+                    onClick={() => onCopy(SAMPLE_MANUAL_YAML)}
                   >
-                    <Trash2 className="w-3 h-3 text-rose-400" />
+                    <Copy className="w-3 h-3" /> 复制 YAML 模板
                   </ActionButton>
                 </div>
-              </div>
-            ))}
-            {cases.length === 0 && (
-              <div className="py-12 text-center space-y-3">
-                <p className="text-sm text-slate-400">用例库还是空的</p>
-                <ActionButton variant="primary" onClick={openCreateCase}>
-                  <Plus className="w-3.5 h-3.5" /> 新建第一条手工用例
-                </ActionButton>
+                <pre className="font-mono text-[11px] text-slate-300 bg-surface-900 border border-slate-800 rounded-lg p-3 overflow-x-auto">
+                  {SAMPLE_MANUAL_YAML}
+                </pre>
               </div>
             )}
+
+            <div className="divide-y divide-slate-800">
+              {cases.map((tc) => {
+                const isGitManual = tc.kind === 'manual' && !!tc.source_path;
+                return (
+                  <div
+                    key={tc.id}
+                    className="px-4 py-3.5 flex items-start justify-between gap-4 hover:bg-surface-800/30"
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-mono text-indigo-400">{tc.priority}</span>
+                        <span className="text-xs px-1.5 py-0.5 rounded bg-surface-800 text-slate-400">
+                          {tc.module_path}
+                        </span>
+                        <span className="text-sm font-medium text-white">{tc.title}</span>
+                        {tc.kind === 'automated' ? (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface-800 border border-slate-700 text-slate-400">
+                            仓库自动化
+                          </span>
+                        ) : isGitManual ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono">
+                            <GitBranch className="w-2.5 h-2.5" /> Git YAML · {tc.source_path}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface-800 border border-slate-700 text-slate-400">
+                            Web 手工
+                          </span>
+                        )}
+                      </div>
+                      {tc.steps && tc.steps.length > 0 && (
+                        <div className="text-xs text-slate-400 pl-2 border-l-2 border-slate-800 space-y-0.5">
+                          {tc.steps.map((s, idx) => (
+                            <div key={idx}>
+                              {idx + 1}. {s.action} →{' '}
+                              <span className="text-emerald-400/80">{s.expected}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {tc.kind === 'manual' && !isGitManual && (
+                        <ActionButton variant="ghost" size="xs" onClick={() => openEditCase(tc)}>
+                          <Pencil className="w-3 h-3" /> 编辑
+                        </ActionButton>
+                      )}
+                      <ActionButton
+                        variant="ghost"
+                        size="xs"
+                        onClick={() =>
+                          onAskConfirm(
+                            `删除用例「${tc.title}」`,
+                            isGitManual
+                              ? '这只会删除平台缓存记录，下次从 Git 同步该分支时将自动重新拉取。'
+                              : '删除后将从用例库和关联的验收计划中移除。',
+                            async () => {
+                              await api.deleteCase(tc.id);
+                              await onReloadProject(selectedProjectId);
+                              onNotify('已删除用例');
+                            },
+                          )
+                        }
+                      >
+                        <Trash2 className="w-3 h-3 text-rose-400" />
+                      </ActionButton>
+                    </div>
+                  </div>
+                );
+              })}
+              {cases.length === 0 && (
+                <div className="py-12 text-center space-y-3">
+                  <p className="text-sm text-slate-400">用例库还是空的</p>
+                  <div className="flex items-center justify-center gap-2">
+                    <ActionButton variant="primary" loading={syncingGit} onClick={handleSyncGitCases}>
+                      <RefreshCw className="w-3.5 h-3.5" /> 从 Git 同步 YAML / 套件
+                    </ActionButton>
+                    <ActionButton variant="ghost" onClick={openCreateCase}>
+                      <Plus className="w-3.5 h-3.5" /> 手动新建 Web 用例
+                    </ActionButton>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -911,10 +1046,32 @@ export function CasesPlansPage({
             </div>
           </div>
 
+          {/* Git-Native YAML Snapshot Toggle */}
+          <label className="flex items-start gap-2.5 p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 cursor-pointer">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={planForm.sync_from_git}
+              onChange={(e) => setPlanForm({ ...planForm, sync_from_git: e.target.checked })}
+            />
+            <div className="space-y-0.5">
+              <div className="text-xs font-medium text-emerald-200 flex items-center gap-1.5">
+                <GitBranch className="w-3.5 h-3.5" /> 从目标分支拉取{' '}
+                <code>tests/manual/*.yaml</code>（分支版本快照）
+              </div>
+              <div className="text-[11px] text-slate-400">
+                勾选后将自动检出 <code className="text-slate-200">{planForm.git_ref || 'main'}</code>{' '}
+                分支的 YAML 手工用例并固化为当前计划快照，多分支并发验收互不覆盖。
+              </div>
+            </div>
+          </label>
+
           <div className="space-y-2">
             <div className="flex items-center justify-between text-xs">
               <span className="text-slate-400">
-                选入用例 ({planForm.selectedCaseIds.length}/{cases.length})
+                {planForm.sync_from_git
+                  ? `额外选入已有用例（可选，已选 ${planForm.selectedCaseIds.length}/${cases.length}）`
+                  : `选入用例 (${planForm.selectedCaseIds.length}/${cases.length})`}
               </span>
               <div className="flex gap-2">
                 <button
@@ -971,6 +1128,11 @@ export function CasesPlansPage({
                   </label>
                 );
               })}
+              {cases.length === 0 && (
+                <div className="px-3 py-4 text-center text-xs text-slate-500">
+                  当前用例库为空，可直接勾选上方「从目标分支拉取 YAML」创建验收计划。
+                </div>
+              )}
             </div>
           </div>
 
@@ -982,7 +1144,7 @@ export function CasesPlansPage({
               type="submit"
               variant="success"
               loading={savingPlan}
-              disabled={planForm.selectedCaseIds.length === 0}
+              disabled={!planForm.sync_from_git && planForm.selectedCaseIds.length === 0}
             >
               创建验收计划
             </ActionButton>

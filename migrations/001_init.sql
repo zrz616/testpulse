@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS plan_items (
     id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     plan_id       UUID NOT NULL REFERENCES test_plans(id) ON DELETE CASCADE,
     case_id       UUID NOT NULL REFERENCES test_cases(id) ON DELETE CASCADE,
+    case_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
     manual_status TEXT NOT NULL DEFAULT 'pending' CHECK (manual_status IN ('pending', 'pass', 'fail', 'blocked')),
     assignee      TEXT NOT NULL DEFAULT '',
     notes         TEXT NOT NULL DEFAULT '',
@@ -130,6 +131,7 @@ CREATE INDEX IF NOT EXISTS idx_defect_links_plan_item ON defect_links(plan_item_
 
 -- Idempotent upgrades for existing databases
 ALTER TABLE test_plans ADD COLUMN IF NOT EXISTS pr_number INT NOT NULL DEFAULT 0;
+ALTER TABLE plan_items ADD COLUMN IF NOT EXISTS case_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE defect_links ALTER COLUMN result_id DROP NOT NULL;
 ALTER TABLE defect_links ADD COLUMN IF NOT EXISTS plan_item_id UUID REFERENCES plan_items(id) ON DELETE CASCADE;
 

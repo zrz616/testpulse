@@ -33,12 +33,14 @@ type Store interface {
 	// Test Cases
 	CreateTestCase(ctx context.Context, tc domain.TestCase) (domain.TestCase, error)
 	UpsertAutomatedCase(ctx context.Context, tc domain.TestCase) (domain.TestCase, error)
+	UpsertGitManualCase(ctx context.Context, tc domain.TestCase) (domain.TestCase, error)
 	ListTestCases(ctx context.Context, projectID string) ([]domain.TestCase, error)
 	UpdateTestCase(ctx context.Context, tc domain.TestCase) (domain.TestCase, error)
 	DeleteTestCase(ctx context.Context, id string) error
 
 	// Test Plans & Items
 	CreateTestPlan(ctx context.Context, plan domain.TestPlan, caseIDs []string) (domain.TestPlan, error)
+	CreateTestPlanWithSnapshots(ctx context.Context, plan domain.TestPlan, cases []domain.TestCase) (domain.TestPlan, error)
 	GetTestPlan(ctx context.Context, id string) (domain.TestPlan, error)
 	ListTestPlans(ctx context.Context, projectID string) ([]domain.TestPlan, error)
 	UpdateTestPlanStatus(ctx context.Context, id string, status string) (domain.TestPlan, error)

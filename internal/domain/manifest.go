@@ -9,8 +9,9 @@ import (
 
 // Manifest represents the business repository's .testops.yaml file.
 type Manifest struct {
-	Version int           `yaml:"version" json:"version"`
-	Suites  []SuiteConfig `yaml:"suites" json:"suites"`
+	Version    int           `yaml:"version" json:"version"`
+	ManualPath string        `yaml:"manual_path,omitempty" json:"manual_path,omitempty"`
+	Suites     []SuiteConfig `yaml:"suites" json:"suites"`
 }
 
 type SuiteConfig struct {

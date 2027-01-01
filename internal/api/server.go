@@ -174,15 +174,12 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSyncManifest(w http.ResponseWriter, r *http.Request) {
 	ref := r.URL.Query().Get("ref")
-	manifest, synced, err := s.Orch.SyncManifest(r.Context(), r.PathValue("id"), ref)
+	res, err := s.Orch.SyncManifest(r.Context(), r.PathValue("id"), ref)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"manifest":     manifest,
-		"synced_cases": synced,
-	})
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleIngestJUnit(w http.ResponseWriter, r *http.Request) {
@@ -316,13 +313,7 @@ func (s *Server) handleListPlans(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreatePlan(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name        string   `json:"name"`
-		Description string   `json:"description"`
-		GitRef      string   `json:"git_ref"`
-		PRNumber    int      `json:"pr_number"`
-		CaseIDs     []string `json:"case_ids"`
-	}
+	var req service.CreatePlanRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeBadRequest(w, err.Error())
 		return
@@ -331,13 +322,7 @@ func (s *Server) handleCreatePlan(w http.ResponseWriter, r *http.Request) {
 		writeBadRequest(w, "name is required")
 		return
 	}
-	plan, err := s.Store.CreateTestPlan(r.Context(), domain.TestPlan{
-		ProjectID:   r.PathValue("id"),
-		Name:        req.Name,
-		Description: req.Description,
-		GitRef:      req.GitRef,
-		PRNumber:    req.PRNumber,
-	}, req.CaseIDs)
+	plan, err := s.Orch.CreatePlan(r.Context(), r.PathValue("id"), req)
 	if err != nil {
 		writeErr(w, err)
 		return

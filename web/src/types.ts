@@ -59,7 +59,9 @@ export interface PlanItem {
   case_title?: string;
   module_path?: string;
   kind?: string;
+  source_path?: string;
   priority?: string;
+  steps?: ManualStep[];
   manual_status: ManualStatus;
   assignee: string;
   notes: string;

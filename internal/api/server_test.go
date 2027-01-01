@@ -300,6 +300,136 @@ func TestAPIKeyAuthAndWebhookDispatch(t *testing.T) {
 	cancelResp.Body.Close()
 }
 
+func TestGitManualCasesSyncAndBranchSnapshotIsolation(t *testing.T) {
+	st := store.NewMemoryStore()
+	cfg := config.Config{ExecutorMode: "native", PublicURL: "http://localhost:8080"}
+	orch := service.NewOrchestrator(cfg, st)
+	srv := NewServer(st, orch, nil)
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	repoDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(repoDir, "tests/api/smoke"), 0755)
+	_ = os.MkdirAll(filepath.Join(repoDir, "tests/manual"), 0755)
+	_ = os.WriteFile(filepath.Join(repoDir, ".testops.yaml"), []byte(`
+version: 1
+manual_path: tests/manual
+suites:
+  - id: smoke-api
+    name: Smoke API
+    type: hurl
+    path: tests/api/smoke
+    tags: [smoke]
+`), 0644)
+	_ = os.WriteFile(filepath.Join(repoDir, "tests/manual/auth.yaml"), []byte(`
+module: 认证模块
+cases:
+  - id: login-1
+    title: 错误密码登录校验 v1
+    priority: P0
+    tags: [auth]
+    steps:
+      - action: 输入错误密码
+        expected: 返回 401 且界面提示清晰
+`), 0644)
+
+	var proj domain.Project
+	postJSON(t, ts.URL+"/api/v1/projects", map[string]any{
+		"name":     "git-manual-demo",
+		"scm_type": "local",
+		"repo_url": repoDir,
+	}, http.StatusCreated, &proj)
+
+	// Add a Web ad-hoc manual case (source_path == "")
+	var webCase domain.TestCase
+	postJSON(t, ts.URL+"/api/v1/projects/"+proj.ID+"/cases", map[string]any{
+		"module_path": "临时检查",
+		"title":       "Web 临时验收项",
+		"priority":    "P1",
+	}, http.StatusCreated, &webCase)
+
+	// 1. Sync from Git: should import 1 automated + 1 Git manual YAML without touching webCase
+	var syncResp service.SyncResult
+	postJSON(t, ts.URL+"/api/v1/projects/"+proj.ID+"/sync?ref=main", nil, http.StatusOK, &syncResp)
+	if syncResp.SyncedAutomated != 1 || syncResp.SyncedManual != 1 || syncResp.SyncedCases != 2 {
+		t.Fatalf("unexpected sync result: %+v", syncResp)
+	}
+
+	// 2. Create Plan A with sync_from_git=true + webCase
+	var planA domain.TestPlan
+	postJSON(t, ts.URL+"/api/v1/projects/"+proj.ID+"/plans", map[string]any{
+		"name":          "PR #10 验收（v1）",
+		"git_ref":       "main",
+		"sync_from_git": true,
+		"case_ids":      []string{webCase.ID},
+	}, http.StatusCreated, &planA)
+
+	// 3. Mutate tests/manual/auth.yaml to v2 (simulating another branch)
+	_ = os.WriteFile(filepath.Join(repoDir, "tests/manual/auth.yaml"), []byte(`
+module: 认证模块
+cases:
+  - id: login-1
+    title: 错误密码登录与风控校验 v2
+    priority: P0
+    tags: [auth, security]
+    steps:
+      - action: 输入错误密码
+        expected: 返回 401 且界面提示清晰
+      - action: 连续输错 5 次
+        expected: 触发风控限流
+`), 0644)
+
+	// 4. Create Plan B with sync_from_git=true (empty case_ids)
+	var planB domain.TestPlan
+	postJSON(t, ts.URL+"/api/v1/projects/"+proj.ID+"/plans", map[string]any{
+		"name":          "PR #11 验收（v2）",
+		"git_ref":       "feat/risk-control",
+		"sync_from_git": true,
+	}, http.StatusCreated, &planB)
+
+	// 5. Verify Plan A kept its v1 snapshot while Plan B has v2!
+	getPlanItems := func(planID string) []domain.PlanItem {
+		resp, err := http.Get(ts.URL + "/api/v1/plans/" + planID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var d struct {
+			Items []domain.PlanItem `json:"items"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&d)
+		return d.Items
+	}
+
+	itemsA := getPlanItems(planA.ID)
+	if len(itemsA) != 2 {
+		t.Fatalf("expected 2 items in planA (1 git + 1 web), got %d", len(itemsA))
+	}
+	var gitItemA *domain.PlanItem
+	for i := range itemsA {
+		if itemsA[i].SourcePath == "tests/manual/auth.yaml#login-1" {
+			gitItemA = &itemsA[i]
+		}
+	}
+	if gitItemA == nil || gitItemA.CaseTitle != "错误密码登录校验 v1" || len(gitItemA.Steps) != 1 {
+		t.Fatalf("planA snapshot was clobbered or missing: %+v", gitItemA)
+	}
+
+	itemsB := getPlanItems(planB.ID)
+	if len(itemsB) != 1 || itemsB[0].CaseTitle != "错误密码登录与风控校验 v2" || len(itemsB[0].Steps) != 2 {
+		t.Fatalf("planB did not capture v2 snapshot: %+v", itemsB)
+	}
+
+	// 6. Verify test_cases catalog was upserted in place (still 3 total: 1 automated + 1 git manual + 1 web manual)
+	casesResp, _ := http.Get(ts.URL + "/api/v1/projects/" + proj.ID + "/cases")
+	defer casesResp.Body.Close()
+	var allCases []domain.TestCase
+	_ = json.NewDecoder(casesResp.Body).Decode(&allCases)
+	if len(allCases) != 3 {
+		t.Fatalf("expected 3 total cases after upsert, got %d", len(allCases))
+	}
+}
+
 func postJSON(t *testing.T, url string, body any, wantStatus int, dst any) {
 	t.Helper()
 	var raw []byte
