@@ -214,15 +214,6 @@ func (s *Server) handleListSCMRepos(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-var defaultExcludedBranchPatterns = []string{
-	"gitops",
-	"gitops-*",
-	"gitops/*",
-	"gh-pages",
-	"dependabot/*",
-	"renovate/*",
-}
-
 func isBranchExcluded(branch, defaultBranch string, patterns []string) bool {
 	if branch == "" || branch == defaultBranch {
 		return false
@@ -290,27 +281,35 @@ func (s *Server) handleListProjectRefs(w http.ResponseWriter, r *http.Request) {
 
 	includeExcluded := strings.EqualFold(r.URL.Query().Get("include_excluded"), "true")
 	if !includeExcluded {
-		patterns := append([]string{}, defaultExcludedBranchPatterns...)
+		var patterns []string
+		if s.Orch != nil && len(s.Orch.Cfg.ExcludeBranches) > 0 {
+			patterns = append(patterns, s.Orch.Cfg.ExcludeBranches...)
+		}
+		if len(project.ExcludeBranches) > 0 {
+			patterns = append(patterns, project.ExcludeBranches...)
+		}
 		if raw, fErr := provider.FetchFile(r.Context(), defBranch, ".testops.yaml"); fErr == nil {
 			if m, mErr := domain.ParseManifest(raw); mErr == nil && len(m.ExcludeBranches) > 0 {
 				patterns = append(patterns, m.ExcludeBranches...)
 			}
 		}
-		filteredBranches := make([]scm.BranchInfo, 0, len(branches))
-		for _, b := range branches {
-			if !isBranchExcluded(b.Name, defBranch, patterns) {
-				filteredBranches = append(filteredBranches, b)
+		if len(patterns) > 0 {
+			filteredBranches := make([]scm.BranchInfo, 0, len(branches))
+			for _, b := range branches {
+				if !isBranchExcluded(b.Name, defBranch, patterns) {
+					filteredBranches = append(filteredBranches, b)
+				}
 			}
-		}
-		branches = filteredBranches
+			branches = filteredBranches
 
-		filteredPRs := make([]scm.PullRequestInfo, 0, len(prs))
-		for _, pr := range prs {
-			if !isBranchExcluded(pr.Branch, defBranch, patterns) {
-				filteredPRs = append(filteredPRs, pr)
+			filteredPRs := make([]scm.PullRequestInfo, 0, len(prs))
+			for _, pr := range prs {
+				if !isBranchExcluded(pr.Branch, defBranch, patterns) {
+					filteredPRs = append(filteredPRs, pr)
+				}
 			}
+			prs = filteredPRs
 		}
-		prs = filteredPRs
 	}
 
 	// Ensure default branch is present and sorted first

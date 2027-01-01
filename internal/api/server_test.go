@@ -482,13 +482,15 @@ func TestSCMDiscoveryStatusReposAndProjectRefs(t *testing.T) {
 		t.Fatalf("unexpected scm repos: %+v", repos)
 	}
 
-	// 3. /api/v1/projects/{id}/refs returns branches (default sorted first) + open PRs
+	// 3. /api/v1/projects/{id}/refs returns all branches when no exclusion configured,
+	//    and filters strictly by configured exclude_branches (project / env / .testops.yaml).
 	var proj domain.Project
 	postJSON(t, ts.URL+"/api/v1/projects", map[string]any{
-		"name":           "testpulse",
-		"scm_type":       "github",
-		"repo_url":       "https://github.com/zrz616/testpulse",
-		"default_branch": "main",
+		"name":             "testpulse",
+		"scm_type":         "github",
+		"repo_url":         "https://github.com/zrz616/testpulse",
+		"default_branch":   "main",
+		"exclude_branches": []string{"gitops-*", "gh-pages", "dependabot/*"},
 	}, http.StatusCreated, &proj)
 
 	refsResp, err := http.Get(ts.URL + "/api/v1/projects/" + proj.ID + "/refs")
@@ -508,10 +510,23 @@ func TestSCMDiscoveryStatusReposAndProjectRefs(t *testing.T) {
 	_ = json.NewDecoder(refsResp.Body).Decode(&refs)
 	refsResp.Body.Close()
 	if len(refs.Branches) != 2 || refs.Branches[0].Name != "main" {
-		t.Fatalf("expected default branch first, got %+v", refs.Branches)
+		t.Fatalf("expected default branch first and configured excludes filtered, got %+v", refs.Branches)
 	}
 	if len(refs.PullRequests) != 1 || refs.PullRequests[0].Number != 2 || refs.PullRequests[0].Branch != "feat/git-manual-cases" {
 		t.Fatalf("unexpected open PRs: %+v", refs.PullRequests)
+	}
+
+	// Clearing exclude_branches returns all 5 branches (nothing hardcoded!)
+	allResp, _ := http.Get(ts.URL + "/api/v1/projects/" + proj.ID + "/refs?include_excluded=true")
+	var allRefs struct {
+		Branches []struct {
+			Name string `json:"name"`
+		} `json:"branches"`
+	}
+	_ = json.NewDecoder(allResp.Body).Decode(&allRefs)
+	allResp.Body.Close()
+	if len(allRefs.Branches) != 5 {
+		t.Fatalf("expected all 5 branches when include_excluded=true, got %d", len(allRefs.Branches))
 	}
 }
 

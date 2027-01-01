@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS projects (
     repo_url            TEXT NOT NULL,
     scm_base_url        TEXT NOT NULL DEFAULT '',
     default_branch      TEXT NOT NULL DEFAULT 'main',
+    exclude_branches    JSONB NOT NULL DEFAULT '[]'::jsonb,
     scm_credential_ref  TEXT NOT NULL DEFAULT '',
     feishu_webhook_url  TEXT NOT NULL DEFAULT '',
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -130,6 +131,7 @@ CREATE INDEX IF NOT EXISTS idx_defect_links_result ON defect_links(result_id);
 CREATE INDEX IF NOT EXISTS idx_defect_links_plan_item ON defect_links(plan_item_id);
 
 -- Idempotent upgrades for existing databases
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS exclude_branches JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE test_plans ADD COLUMN IF NOT EXISTS pr_number INT NOT NULL DEFAULT 0;
 ALTER TABLE plan_items ADD COLUMN IF NOT EXISTS case_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE defect_links ALTER COLUMN result_id DROP NOT NULL;

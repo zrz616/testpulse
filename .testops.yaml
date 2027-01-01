@@ -1,5 +1,9 @@
 version: 1
 manual_path: tests/manual
+exclude_branches:
+  - "gitops*"
+  - "gh-pages"
+  - "dependabot/*"
 suites:
   - id: smoke-api
     name: TestPulse Health & API 冒烟

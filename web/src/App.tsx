@@ -608,6 +608,7 @@ export default function App() {
               onSeedDemo={handleSeedDemo}
               onReloadAll={loadCore}
               onReloadProject={loadProjectData}
+              onRefreshRefs={(pid, branch) => loadRefs(pid, branch)}
               onRunTriggered={async (runId) => {
                 await loadCore();
                 openRun(runId);

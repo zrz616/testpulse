@@ -55,6 +55,7 @@ type Project struct {
 	RepoURL          string    `json:"repo_url"`
 	SCMBaseURL       string    `json:"scm_base_url,omitempty"`
 	DefaultBranch    string    `json:"default_branch"`
+	ExcludeBranches  []string  `json:"exclude_branches,omitempty"`
 	SCMCredentialRef string    `json:"scm_credential_ref,omitempty"`
 	FeishuWebhookURL string    `json:"feishu_webhook_url,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`

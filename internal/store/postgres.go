@@ -64,27 +64,32 @@ func (s *PostgresStore) CreateProject(ctx context.Context, p domain.Project) (do
 	if p.DefaultBranch == "" {
 		p.DefaultBranch = "main"
 	}
+	exclJSON, _ := json.Marshal(nonNilSlice(p.ExcludeBranches))
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO projects (id, name, description, scm_type, repo_url, scm_base_url, default_branch, scm_credential_ref, feishu_webhook_url)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		INSERT INTO projects (id, name, description, scm_type, repo_url, scm_base_url, default_branch, exclude_branches, scm_credential_ref, feishu_webhook_url)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 		RETURNING created_at, updated_at
-	`, p.ID, p.Name, p.Description, p.SCMType, p.RepoURL, p.SCMBaseURL, p.DefaultBranch, p.SCMCredentialRef, p.FeishuWebhookURL).
+	`, p.ID, p.Name, p.Description, p.SCMType, p.RepoURL, p.SCMBaseURL, p.DefaultBranch, exclJSON, p.SCMCredentialRef, p.FeishuWebhookURL).
 		Scan(&p.CreatedAt, &p.UpdatedAt)
 	return p, mapPGError(err)
 }
 
 func (s *PostgresStore) GetProject(ctx context.Context, id string) (domain.Project, error) {
 	var p domain.Project
+	var exclRaw []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, name, description, scm_type, repo_url, scm_base_url, default_branch, scm_credential_ref, feishu_webhook_url, created_at, updated_at
+		SELECT id, name, description, scm_type, repo_url, scm_base_url, default_branch, exclude_branches, scm_credential_ref, feishu_webhook_url, created_at, updated_at
 		FROM projects WHERE id = $1
-	`, id).Scan(&p.ID, &p.Name, &p.Description, &p.SCMType, &p.RepoURL, &p.SCMBaseURL, &p.DefaultBranch, &p.SCMCredentialRef, &p.FeishuWebhookURL, &p.CreatedAt, &p.UpdatedAt)
+	`, id).Scan(&p.ID, &p.Name, &p.Description, &p.SCMType, &p.RepoURL, &p.SCMBaseURL, &p.DefaultBranch, &exclRaw, &p.SCMCredentialRef, &p.FeishuWebhookURL, &p.CreatedAt, &p.UpdatedAt)
+	if err == nil {
+		_ = json.Unmarshal(exclRaw, &p.ExcludeBranches)
+	}
 	return p, mapPGError(err)
 }
 
 func (s *PostgresStore) ListProjects(ctx context.Context) ([]domain.Project, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, name, description, scm_type, repo_url, scm_base_url, default_branch, scm_credential_ref, feishu_webhook_url, created_at, updated_at
+		SELECT id, name, description, scm_type, repo_url, scm_base_url, default_branch, exclude_branches, scm_credential_ref, feishu_webhook_url, created_at, updated_at
 		FROM projects ORDER BY created_at DESC
 	`)
 	if err != nil {
@@ -94,21 +99,24 @@ func (s *PostgresStore) ListProjects(ctx context.Context) ([]domain.Project, err
 	out := make([]domain.Project, 0)
 	for rows.Next() {
 		var p domain.Project
-		if err := rows.Scan(&p.ID, &p.Name, &p.Description, &p.SCMType, &p.RepoURL, &p.SCMBaseURL, &p.DefaultBranch, &p.SCMCredentialRef, &p.FeishuWebhookURL, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		var exclRaw []byte
+		if err := rows.Scan(&p.ID, &p.Name, &p.Description, &p.SCMType, &p.RepoURL, &p.SCMBaseURL, &p.DefaultBranch, &exclRaw, &p.SCMCredentialRef, &p.FeishuWebhookURL, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
+		_ = json.Unmarshal(exclRaw, &p.ExcludeBranches)
 		out = append(out, p)
 	}
 	return out, rows.Err()
 }
 
 func (s *PostgresStore) UpdateProject(ctx context.Context, p domain.Project) (domain.Project, error) {
+	exclJSON, _ := json.Marshal(nonNilSlice(p.ExcludeBranches))
 	err := s.pool.QueryRow(ctx, `
 		UPDATE projects
-		SET name=$2, description=$3, scm_type=$4, repo_url=$5, scm_base_url=$6, default_branch=$7, scm_credential_ref=$8, feishu_webhook_url=$9, updated_at=NOW()
+		SET name=$2, description=$3, scm_type=$4, repo_url=$5, scm_base_url=$6, default_branch=$7, exclude_branches=$8, scm_credential_ref=$9, feishu_webhook_url=$10, updated_at=NOW()
 		WHERE id=$1
 		RETURNING created_at, updated_at
-	`, p.ID, p.Name, p.Description, p.SCMType, p.RepoURL, p.SCMBaseURL, p.DefaultBranch, p.SCMCredentialRef, p.FeishuWebhookURL).
+	`, p.ID, p.Name, p.Description, p.SCMType, p.RepoURL, p.SCMBaseURL, p.DefaultBranch, exclJSON, p.SCMCredentialRef, p.FeishuWebhookURL).
 		Scan(&p.CreatedAt, &p.UpdatedAt)
 	return p, mapPGError(err)
 }

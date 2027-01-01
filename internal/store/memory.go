@@ -57,6 +57,9 @@ func (s *MemoryStore) CreateProject(_ context.Context, p domain.Project) (domain
 	if p.DefaultBranch == "" {
 		p.DefaultBranch = "main"
 	}
+	if p.ExcludeBranches == nil {
+		p.ExcludeBranches = []string{}
+	}
 	p.CreatedAt = now
 	p.UpdatedAt = now
 	s.projects[p.ID] = p
@@ -92,6 +95,9 @@ func (s *MemoryStore) UpdateProject(_ context.Context, p domain.Project) (domain
 		return domain.Project{}, ErrNotFound
 	}
 	p.CreatedAt = cur.CreatedAt
+	if p.ExcludeBranches == nil {
+		p.ExcludeBranches = []string{}
+	}
 	p.UpdatedAt = time.Now().UTC()
 	s.projects[p.ID] = p
 	return p, nil

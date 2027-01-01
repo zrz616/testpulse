@@ -10,6 +10,7 @@ export interface Project {
   repo_url: string;
   scm_base_url?: string;
   default_branch: string;
+  exclude_branches?: string[];
   scm_credential_ref?: string;
   feishu_webhook_url?: string;
   created_at: string;

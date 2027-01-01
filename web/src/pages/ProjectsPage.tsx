@@ -63,6 +63,7 @@ interface ProjectsPageProps {
   onSeedDemo: () => void;
   onReloadAll: () => Promise<void>;
   onReloadProject: (pid: string) => Promise<void>;
+  onRefreshRefs: (pid: string, fallbackBranch?: string) => Promise<void>;
   onRunTriggered: (runId: string) => void;
   onAskConfirm: (title: string, message: string, action: () => Promise<void>) => void;
   onCopy: (text: string) => void;
@@ -83,6 +84,7 @@ export function ProjectsPage({
   onSeedDemo,
   onReloadAll,
   onReloadProject,
+  onRefreshRefs,
   onRunTriggered,
   onAskConfirm,
   onCopy,
@@ -106,6 +108,7 @@ export function ProjectsPage({
     repo_url: '',
     scm_base_url: '',
     default_branch: 'main',
+    exclude_branches: '',
     feishu_webhook_url: '',
   });
   const [savingProj, setSavingProj] = useState(false);
@@ -159,6 +162,7 @@ export function ProjectsPage({
       repo_url: '',
       scm_base_url: '',
       default_branch: 'main',
+      exclude_branches: '',
       feishu_webhook_url: '',
     });
     setProjDrawerOpen(true);
@@ -215,6 +219,7 @@ export function ProjectsPage({
       repo_url: p.repo_url,
       scm_base_url: p.scm_base_url || '',
       default_branch: p.default_branch || 'main',
+      exclude_branches: (p.exclude_branches || []).join(', '),
       feishu_webhook_url: p.feishu_webhook_url || '',
     });
     setProjDrawerOpen(true);
@@ -223,17 +228,35 @@ export function ProjectsPage({
   const handleSaveProject = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingProj(true);
+    const excludeList = projForm.exclude_branches
+      .split(/[,\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const payload = {
+      name: projForm.name,
+      description: projForm.description,
+      scm_type: projForm.scm_type,
+      repo_url: projForm.repo_url,
+      scm_base_url: projForm.scm_base_url,
+      default_branch: projForm.default_branch,
+      exclude_branches: excludeList,
+      feishu_webhook_url: projForm.feishu_webhook_url,
+    };
     try {
       if (editingProjId) {
-        await api.updateProject(editingProjId, projForm);
+        await api.updateProject(editingProjId, payload);
         onNotify(`已更新项目 ${projForm.name}`);
+        await onReloadAll();
+        if (editingProjId === selectedProjectId) {
+          await onRefreshRefs(editingProjId, projForm.default_branch);
+        }
       } else {
-        const created = await api.createProject(projForm);
+        const created = await api.createProject(payload);
         onSelectProject(created.id);
         onNotify(`已创建项目 ${created.name}`);
+        await onReloadAll();
       }
       setProjDrawerOpen(false);
-      await onReloadAll();
     } catch (err) {
       onNotify((err as Error).message);
     } finally {
@@ -426,9 +449,14 @@ export function ProjectsPage({
               </div>
               {p.description && <p className="text-xs text-slate-400 line-clamp-2">{p.description}</p>}
               <div className="text-xs font-mono text-slate-500 truncate">{p.repo_url}</div>
-              <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 border-t border-slate-800/80">
+              <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 border-t border-slate-800/80 gap-2">
                 <span className="uppercase">{p.scm_type}</span>
-                <span>默认分支: {p.default_branch}</span>
+                <span className="truncate">
+                  默认分支: {p.default_branch}
+                  {p.exclude_branches && p.exclude_branches.length > 0
+                    ? ` · 排除: ${p.exclude_branches.join(', ')}`
+                    : ''}
+                </span>
               </div>
             </div>
           );
@@ -778,6 +806,38 @@ export function ProjectsPage({
                 value={projForm.scm_base_url}
                 onChange={(e) => setProjForm({ ...projForm, scm_base_url: e.target.value })}
               />
+            </div>
+            <div>
+              <label className="text-xs text-slate-400">
+                排除分支规则（可选，逗号分隔，支持 <code>*</code> 通配符）
+              </label>
+              <input
+                className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono text-xs"
+                placeholder="如：gitops*, gh-pages, dependabot/*"
+                value={projForm.exclude_branches}
+                onChange={(e) => setProjForm({ ...projForm, exclude_branches: e.target.value })}
+              />
+              <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
+                <span className="text-[11px] text-slate-500">快捷添加：</span>
+                {['gitops*', 'gh-pages', 'dependabot/*', 'renovate/*'].map((pat) => (
+                  <button
+                    key={pat}
+                    type="button"
+                    onClick={() => {
+                      const cur = projForm.exclude_branches
+                        .split(/[,\n]/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      if (!cur.includes(pat)) {
+                        setProjForm({ ...projForm, exclude_branches: [...cur, pat].join(', ') });
+                      }
+                    }}
+                    className="px-1.5 py-0.5 text-[11px] font-mono rounded bg-surface-800 border border-slate-700 text-slate-300 hover:border-indigo-400 hover:text-white"
+                  >
+                    + {pat}
+                  </button>
+                ))}
+              </div>
             </div>
             <div>
               <label className="text-xs text-slate-400">飞书 Webhook URL（可选）</label>
