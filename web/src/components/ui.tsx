@@ -1,6 +1,22 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, KeyRound, Loader2, X } from 'lucide-react';
+import { AlertTriangle, FolderGit2, KeyRound, Loader2, Plus, Rocket, X } from 'lucide-react';
 import { getStoredApiKey, setStoredApiKey } from '../api';
+
+const STATUS_LABELS: Record<string, string> = {
+  passed: '已通过',
+  pass: '通过',
+  failed: '失败',
+  fail: '失败',
+  error: '执行异常',
+  cancelled: '已取消',
+  running: '运行中',
+  queued: '排队中',
+  blocked: '阻塞',
+  pending: '待测',
+  open: '进行中',
+  archived: '已归档',
+  skipped: '已跳过',
+};
 
 export function StatusBadge({ status }: { status: string }) {
   const map: Record<string, string> = {
@@ -18,11 +34,11 @@ export function StatusBadge({ status }: { status: string }) {
   };
   return (
     <span
-      className={`inline-flex items-center px-2 py-0.5 text-[11px] font-medium rounded border ${
+      className={`inline-flex items-center px-2 py-0.5 text-[11px] font-medium rounded border whitespace-nowrap ${
         map[status] || 'bg-slate-500/15 text-slate-300 border-slate-500/30'
       }`}
     >
-      {status.toUpperCase()}
+      {STATUS_LABELS[status] || status}
     </span>
   );
 }
@@ -56,12 +72,48 @@ export function ActionButton({
   return (
     <button
       disabled={disabled || loading}
-      className={`inline-flex items-center justify-center rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed ${variants[variant]} ${sizes[size]} ${className}`}
+      className={`inline-flex items-center justify-center rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap ${variants[variant]} ${sizes[size]} ${className}`}
       {...rest}
     >
       {loading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
       {children}
     </button>
+  );
+}
+
+interface NoProjectEmptyStateProps {
+  title: string;
+  description: string;
+  seedingDemo: boolean;
+  onCreateProject: () => void;
+  onSeedDemo: () => void;
+}
+
+export function NoProjectEmptyState({
+  title,
+  description,
+  seedingDemo,
+  onCreateProject,
+  onSeedDemo,
+}: NoProjectEmptyStateProps) {
+  return (
+    <div className="max-w-2xl mx-auto mt-10 bg-surface-900 border border-slate-800 rounded-2xl p-8 text-center space-y-5">
+      <div className="w-12 h-12 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-300 mx-auto">
+        <FolderGit2 className="w-6 h-6" />
+      </div>
+      <div className="space-y-1.5">
+        <h2 className="text-lg font-semibold text-white">{title}</h2>
+        <p className="text-sm text-slate-400 leading-relaxed">{description}</p>
+      </div>
+      <div className="flex items-center justify-center gap-3 flex-wrap pt-1">
+        <ActionButton variant="primary" size="md" loading={seedingDemo} onClick={onSeedDemo}>
+          <Rocket className="w-4 h-4" /> 一键导入体验项目（随时可删）
+        </ActionButton>
+        <ActionButton variant="ghost" size="md" onClick={onCreateProject}>
+          <Plus className="w-4 h-4" /> 手动注册我的业务仓库
+        </ActionButton>
+      </div>
+    </div>
   );
 }
 
@@ -190,8 +242,8 @@ export function ApiKeyModal({ open, onClose, onSaved }: ApiKeyModalProps) {
           </button>
         </div>
         <p className="text-xs text-slate-400 leading-relaxed">
-          服务端已启用 <code className="text-indigo-300">TESTPULSE_API_KEY</code>{' '}
-          保护时，请输入对应的 API Key（仅保存在当前浏览器 <code className="text-slate-300">localStorage</code>，所有请求和 SSE 实时日志会自动携带）。留空保存可清除本地 Key。
+          仅当服务端开启 <code className="text-indigo-300">TESTPULSE_API_KEY</code>{' '}
+          时需要填写（保存在当前浏览器 <code className="text-slate-300">localStorage</code>）。留空保存可清除本地 Key。
         </p>
         <input
           type="password"

@@ -6,10 +6,12 @@ import {
   FolderGit2,
   Gauge,
   KeyRound,
+  Plus,
+  Rocket,
   Terminal,
 } from 'lucide-react';
 import { api, getStoredApiKey, setUnauthorizedHandler } from './api';
-import { ApiKeyModal, ConfirmDialog } from './components/ui';
+import { ActionButton, ApiKeyModal, ConfirmDialog } from './components/ui';
 import { CasesPlansPage } from './pages/CasesPlansPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { ProjectsPage } from './pages/ProjectsPage';
@@ -37,21 +39,11 @@ interface RouteState {
 function parseHash(): RouteState {
   const hash = window.location.hash.replace(/^#\/?/, '');
   const parts = hash.split('/').filter(Boolean);
-  if (parts[0] === 'runs') {
-    return { tab: 'runs', runId: parts[1] || '', planId: '' };
-  }
-  if (parts[0] === 'plans') {
-    return { tab: 'cases', runId: '', planId: parts[1] || '' };
-  }
-  if (parts[0] === 'cases') {
-    return { tab: 'cases', runId: '', planId: '' };
-  }
-  if (parts[0] === 'projects') {
-    return { tab: 'projects', runId: '', planId: '' };
-  }
-  if (parts[0] === 'schedules') {
-    return { tab: 'schedules', runId: '', planId: '' };
-  }
+  if (parts[0] === 'runs') return { tab: 'runs', runId: parts[1] || '', planId: '' };
+  if (parts[0] === 'plans') return { tab: 'cases', runId: '', planId: parts[1] || '' };
+  if (parts[0] === 'cases') return { tab: 'cases', runId: '', planId: '' };
+  if (parts[0] === 'projects') return { tab: 'projects', runId: '', planId: '' };
+  if (parts[0] === 'schedules') return { tab: 'schedules', runId: '', planId: '' };
   return { tab: 'dashboard', runId: '', planId: '' };
 }
 
@@ -82,6 +74,8 @@ export default function App() {
   const [baselines, setBaselines] = useState<PerfBaseline[]>([]);
   const [runs, setRuns] = useState<TestRun[]>([]);
   const [refreshing, setRefreshing] = useState(false);
+  const [seedingDemo, setSeedingDemo] = useState(false);
+  const [openCreateProjectNonce, setOpenCreateProjectNonce] = useState(0);
 
   const [toast, setToast] = useState<string>('');
   const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
@@ -95,7 +89,7 @@ export default function App() {
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(''), 3500);
+    setTimeout(() => setToast(''), 4000);
   }, []);
 
   const handleCopy = useCallback(
@@ -125,7 +119,6 @@ export default function App() {
     }
   };
 
-  // Keep URL hash in sync with navigation state
   useEffect(() => {
     writeHash(tab, selectedRunId, selectedPlanId);
   }, [tab, selectedRunId, selectedPlanId]);
@@ -143,6 +136,7 @@ export default function App() {
 
   const selectProject = (id: string) => {
     setSelectedProjectId(id);
+    setSelectedPlanId('');
     try {
       localStorage.setItem('testpulse_project_id', id);
     } catch {
@@ -170,7 +164,14 @@ export default function App() {
 
   const loadProjectData = useCallback(
     async (pid: string) => {
-      if (!pid) return;
+      if (!pid) {
+        setEnvs([]);
+        setCases([]);
+        setPlans([]);
+        setSchedules([]);
+        setBaselines([]);
+        return;
+      }
       try {
         const [e, c, pl, sc, bl] = await Promise.all([
           api.listEnvironments(pid),
@@ -184,6 +185,7 @@ export default function App() {
         setPlans(pl);
         setSchedules(sc);
         setBaselines(bl);
+        setSelectedPlanId((cur) => (cur && pl.some((x) => x.id === cur) ? cur : pl[0]?.id || ''));
       } catch (err) {
         notify(`加载项目详情失败: ${(err as Error).message}`);
       }
@@ -197,8 +199,108 @@ export default function App() {
   }, [loadCore]);
 
   useEffect(() => {
-    if (selectedProjectId) loadProjectData(selectedProjectId);
+    loadProjectData(selectedProjectId);
   }, [selectedProjectId, loadProjectData]);
+
+  // One-click demo seeder so first-time users immediately see a live working workflow (cascading-deletable)
+  const handleSeedDemo = async () => {
+    setSeedingDemo(true);
+    try {
+      const demoName = `demo-playground-${Math.floor(Date.now() / 1000) % 1000}`;
+      const proj = await api.createProject({
+        name: demoName,
+        description: '体验演示项目（试完在「项目与环境」点删除即可一键清空所有关联数据）',
+        scm_type: 'github',
+        repo_url: 'https://github.com/zrz616/testpulse',
+        default_branch: 'main',
+      });
+      await api.createEnvironment(proj.id, {
+        name: 'test-env',
+        base_url: window.location.origin,
+        variables: { APP_ENV: 'demo', API_VERSION: 'v1' },
+      });
+
+      const c1 = await api.createCase(proj.id, {
+        module_path: '核心主流程',
+        title: '登录并校验健康检查接口返回 200',
+        priority: 'P0',
+        kind: 'manual',
+        tags: ['smoke'],
+        steps: [
+          { action: '打开测试环境首页并访问 /api/v1/health', expected: 'HTTP 200 且 status=ok' },
+          { action: '使用测试账号登录系统', expected: '跳转到总览页，无控制台报错' },
+        ],
+      });
+      const c2 = await api.createCase(proj.id, {
+        module_path: '权限与安全',
+        title: '未携带 Token 访问受保护接口返回 401',
+        priority: 'P1',
+        kind: 'manual',
+        tags: ['security'],
+        steps: [{ action: '清除本地凭证后请求私有接口', expected: '返回 401 并弹出鉴权提示' }],
+      });
+      const c3 = await api.createCase(proj.id, {
+        module_path: '异常边界',
+        title: '表单提交非法参数给出清晰中文提示',
+        priority: 'P1',
+        kind: 'manual',
+        tags: ['ux'],
+        steps: [{ action: '提交空标题或非法 URL', expected: '页面给出明确错误提示，不崩溃' }],
+      });
+
+      const plan = await api.createPlan(proj.id, {
+        name: 'v1.0 发版验收（演示）',
+        description: '体验人工勾选、填写备注、一键提 Issue 与回写验收结论',
+        git_ref: 'main',
+        pr_number: 1,
+        case_ids: [c1.id, c2.id, c3.id],
+      });
+      const planDet = await api.getPlanDetail(plan.id);
+      if (planDet.items[0]) {
+        await api.updatePlanItem(planDet.items[0].id, {
+          manual_status: 'pass',
+          assignee: 'qa',
+          notes: '主流程已验证通过',
+        });
+      }
+      if (planDet.items[1]) {
+        await api.updatePlanItem(planDet.items[1].id, {
+          manual_status: 'fail',
+          assignee: 'qa',
+          notes: '示例失败备注：此处可测试点击「提 Issue」或「提交验收结论」',
+        });
+      }
+
+      // Ingest a realistic sample JUnit report so Reports page has immediate visual data
+      const sampleJUnit = `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="api/smoke" time="0.48">
+    <testcase classname="health" name="GET /api/v1/health returns 200 ok" time="0.08"/>
+    <testcase classname="projects" name="POST /api/v1/projects creates project" time="0.14"/>
+    <testcase classname="auth" name="GET /api/v1/admin rejects expired token" time="0.26">
+      <failure message="expected HTTP 401, got 403">AssertionError: status code mismatch on staging preview</failure>
+    </testcase>
+  </testsuite>
+</testsuites>`;
+      await api.ingestJUnit(proj.id, 'demo-smoke-suite', 'main', sampleJUnit);
+
+      selectProject(proj.id);
+      await loadCore();
+      await loadProjectData(proj.id);
+      setSelectedPlanId(plan.id);
+      setTab('cases');
+      notify(`已创建体验项目 ${demoName}，试完可在「项目与环境」一键删除`);
+    } catch (err) {
+      notify(`导入体验项目失败: ${(err as Error).message}`);
+    } finally {
+      setSeedingDemo(false);
+    }
+  };
+
+  const openCreateProjectFlow = () => {
+    setTab('projects');
+    setOpenCreateProjectNonce((n) => n + 1);
+  };
 
   const automatedSuites = Array.from(
     new Set(cases.filter((c) => c.kind === 'automated' && c.suite_id).map((c) => c.suite_id!)),
@@ -212,36 +314,23 @@ export default function App() {
   return (
     <div className="min-h-screen flex bg-surface-950 text-slate-100">
       {/* Sidebar */}
-      <aside className="w-60 bg-surface-900 border-r border-slate-800/80 flex flex-col shrink-0">
-        <div className="p-5 border-b border-slate-800/80 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center text-indigo-300">
-              <Activity className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="font-semibold tracking-tight text-white">TestPulse</div>
-              <div className="text-[11px] text-slate-400">Git-Native TestOps</div>
-            </div>
+      <aside className="w-56 bg-surface-900 border-r border-slate-800/80 flex flex-col shrink-0">
+        <div className="px-4 py-4 border-b border-slate-800/80 flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center text-indigo-300">
+            <Activity className="w-5 h-5" />
           </div>
-          <button
-            onClick={() => setApiKeyModalOpen(true)}
-            className={`p-1.5 rounded-md border transition ${
-              getStoredApiKey()
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                : 'bg-surface-800 border-slate-700 text-slate-400 hover:text-white'
-            }`}
-            title="配置 API Key"
-          >
-            <KeyRound className="w-3.5 h-3.5" />
-          </button>
+          <div>
+            <div className="font-semibold tracking-tight text-white">TestPulse</div>
+            <div className="text-[11px] text-slate-400">Git-Native 持续测试</div>
+          </div>
         </div>
 
         <nav className="p-3 space-y-1 flex-1">
           {[
             { id: 'dashboard', label: '总览看板', icon: Gauge },
             { id: 'projects', label: '项目与环境', icon: FolderGit2 },
-            { id: 'runs', label: '执行报告', icon: Terminal },
             { id: 'cases', label: '用例与验收计划', icon: ClipboardCheck },
+            { id: 'runs', label: '执行报告', icon: Terminal },
             { id: 'schedules', label: '定时回归与基线', icon: Clock },
           ].map((item) => {
             const Icon = item.icon;
@@ -252,7 +341,7 @@ export default function App() {
                 onClick={() => setTab(item.id as Tab)}
                 className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition ${
                   active
-                    ? 'bg-indigo-500/15 text-indigo-200 border border-indigo-500/30'
+                    ? 'bg-indigo-500/15 text-indigo-200 border border-indigo-500/30 font-medium'
                     : 'text-slate-400 hover:bg-surface-800 hover:text-slate-200'
                 }`}
               >
@@ -263,101 +352,152 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-3 border-t border-slate-800/80">
-          <label className="block text-[11px] uppercase tracking-wider text-slate-500 mb-1">
-            当前项目
-          </label>
-          <select
-            className="w-full bg-surface-800 border border-slate-700 rounded-md px-2.5 py-1.5 text-sm text-slate-200"
-            value={selectedProjectId}
-            onChange={(e) => selectProject(e.target.value)}
-          >
-            {projects.length === 0 && <option value="">暂无项目</option>}
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name} ({p.scm_type})
-              </option>
-            ))}
-          </select>
+        <div className="p-3 border-t border-slate-800/80 text-[11px] text-slate-500 space-y-1">
+          <div>流程：选项目 → 建用例/同步 → 跑测试/验收</div>
         </div>
       </aside>
 
-      {/* Main Content */}
-      <main className="flex-1 p-6 overflow-y-auto">
-        {toast && (
-          <div className="fixed top-4 right-4 z-50 bg-indigo-600 text-white text-sm px-4 py-2 rounded-lg shadow-lg">
-            {toast}
+      {/* Right Column: Prominent Top Project Bar + Main Content */}
+      <div className="flex-1 flex flex-col min-w-0">
+        <header className="h-14 bg-surface-900/90 border-b border-slate-800/80 px-6 flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="text-xs text-slate-400 shrink-0">当前项目</span>
+            <select
+              className="bg-surface-800 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white min-w-[180px] max-w-xs"
+              value={selectedProjectId}
+              onChange={(e) => selectProject(e.target.value)}
+            >
+              {projects.length === 0 && <option value="">尚未创建项目</option>}
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({p.scm_type})
+                </option>
+              ))}
+            </select>
+            <ActionButton variant="ghost" size="xs" onClick={openCreateProjectFlow}>
+              <Plus className="w-3.5 h-3.5" /> 新建项目
+            </ActionButton>
           </div>
-        )}
 
-        {tab === 'dashboard' && (
-          <DashboardPage
-            stats={stats}
-            refreshing={refreshing}
-            onRefresh={loadCore}
-            onOpenRun={openRun}
-            onGoProjects={() => setTab('projects')}
-          />
-        )}
+          <div className="flex items-center gap-2 shrink-0">
+            {projects.length === 0 && (
+              <ActionButton
+                variant="primary"
+                size="xs"
+                loading={seedingDemo}
+                onClick={handleSeedDemo}
+              >
+                <Rocket className="w-3.5 h-3.5" /> 一键导入体验项目
+              </ActionButton>
+            )}
+            <button
+              onClick={() => setApiKeyModalOpen(true)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs transition ${
+                getStoredApiKey()
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                  : 'bg-surface-800 border-slate-700 text-slate-400 hover:text-white'
+              }`}
+              title="配置 API Key"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{getStoredApiKey() ? '已配 Key' : 'API Key'}</span>
+            </button>
+          </div>
+        </header>
 
-        {tab === 'projects' && (
-          <ProjectsPage
-            projects={projects}
-            selectedProjectId={selectedProjectId}
-            envs={envs}
-            automatedSuites={automatedSuites}
-            onSelectProject={selectProject}
-            onReloadAll={loadCore}
-            onReloadProject={loadProjectData}
-            onRunTriggered={async (runId) => {
-              await loadCore();
-              openRun(runId);
-            }}
-            onAskConfirm={handleAskConfirm}
-            onNotify={notify}
-          />
-        )}
+        <main className="flex-1 p-6 overflow-y-auto">
+          {toast && (
+            <div className="fixed bottom-5 right-5 z-50 bg-indigo-600 text-white text-sm px-4 py-2.5 rounded-xl shadow-2xl border border-indigo-400/40 max-w-md">
+              {toast}
+            </div>
+          )}
 
-        {tab === 'runs' && (
-          <RunsPage
-            runs={runs}
-            selectedProjectId={selectedProjectId}
-            selectedRunId={selectedRunId}
-            onSelectRun={setSelectedRunId}
-            onReloadRuns={loadCore}
-            onReloadBaselines={() => loadProjectData(selectedProjectId)}
-            onCopy={handleCopy}
-            onNotify={notify}
-          />
-        )}
+          {tab === 'dashboard' && (
+            <DashboardPage
+              stats={stats}
+              projects={projects}
+              refreshing={refreshing}
+              seedingDemo={seedingDemo}
+              onRefresh={loadCore}
+              onSeedDemo={handleSeedDemo}
+              onOpenRun={openRun}
+              onNavigate={(t) => setTab(t)}
+            />
+          )}
 
-        {tab === 'cases' && (
-          <CasesPlansPage
-            selectedProjectId={selectedProjectId}
-            cases={cases}
-            plans={plans}
-            selectedPlanId={selectedPlanId}
-            onSelectPlan={setSelectedPlanId}
-            onReloadProject={loadProjectData}
-            onAskConfirm={handleAskConfirm}
-            onCopy={handleCopy}
-            onNotify={notify}
-          />
-        )}
+          {tab === 'projects' && (
+            <ProjectsPage
+              projects={projects}
+              selectedProjectId={selectedProjectId}
+              envs={envs}
+              automatedSuites={automatedSuites}
+              openCreateSignal={openCreateProjectNonce}
+              seedingDemo={seedingDemo}
+              onSelectProject={selectProject}
+              onSeedDemo={handleSeedDemo}
+              onReloadAll={loadCore}
+              onReloadProject={loadProjectData}
+              onRunTriggered={async (runId) => {
+                await loadCore();
+                openRun(runId);
+              }}
+              onAskConfirm={handleAskConfirm}
+              onCopy={handleCopy}
+              onNotify={notify}
+            />
+          )}
 
-        {tab === 'schedules' && (
-          <SchedulesPage
-            selectedProjectId={selectedProjectId}
-            envs={envs}
-            automatedSuites={automatedSuites}
-            schedules={schedules}
-            baselines={baselines}
-            onReloadProject={loadProjectData}
-            onAskConfirm={handleAskConfirm}
-            onNotify={notify}
-          />
-        )}
-      </main>
+          {tab === 'runs' && (
+            <RunsPage
+              runs={runs}
+              selectedProjectId={selectedProjectId}
+              selectedRunId={selectedRunId}
+              seedingDemo={seedingDemo}
+              onSelectRun={setSelectedRunId}
+              onReloadRuns={loadCore}
+              onReloadBaselines={() => loadProjectData(selectedProjectId)}
+              onGoTrigger={() => setTab('projects')}
+              onCreateProject={openCreateProjectFlow}
+              onSeedDemo={handleSeedDemo}
+              onCopy={handleCopy}
+              onNotify={notify}
+            />
+          )}
+
+          {tab === 'cases' && (
+            <CasesPlansPage
+              selectedProjectId={selectedProjectId}
+              cases={cases}
+              plans={plans}
+              selectedPlanId={selectedPlanId}
+              seedingDemo={seedingDemo}
+              onSelectPlan={setSelectedPlanId}
+              onReloadProject={loadProjectData}
+              onCreateProject={openCreateProjectFlow}
+              onSeedDemo={handleSeedDemo}
+              onAskConfirm={handleAskConfirm}
+              onCopy={handleCopy}
+              onNotify={notify}
+            />
+          )}
+
+          {tab === 'schedules' && (
+            <SchedulesPage
+              selectedProjectId={selectedProjectId}
+              envs={envs}
+              automatedSuites={automatedSuites}
+              schedules={schedules}
+              baselines={baselines}
+              seedingDemo={seedingDemo}
+              onReloadProject={loadProjectData}
+              onCreateProject={openCreateProjectFlow}
+              onSeedDemo={handleSeedDemo}
+              onAskConfirm={handleAskConfirm}
+              onNotify={notify}
+            />
+          )}
+        </main>
+      </div>
 
       {/* Global Modals */}
       <ConfirmDialog

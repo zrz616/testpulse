@@ -1,18 +1,36 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  Copy,
   Eye,
   EyeOff,
+  FileCode2,
   FolderGit2,
   Globe,
   Pencil,
   Play,
   Plus,
   RefreshCw,
+  Rocket,
   Trash2,
 } from 'lucide-react';
 import { api } from '../api';
 import { ActionButton, Drawer } from '../components/ui';
 import type { Environment, Project, SCMType } from '../types';
+
+const SAMPLE_MANIFEST = `version: 1
+suites:
+  - id: smoke-api
+    name: API 冒烟测试
+    type: hurl
+    path: tests/api/smoke
+    tags: [pr, postsync, smoke]
+  - id: perf-smoke
+    name: k6 压测
+    type: k6
+    script: tests/perf/smoke_load.js
+    defaults:
+      vus: 10
+      duration: 30s`;
 
 interface KVRow {
   key: string;
@@ -25,11 +43,15 @@ interface ProjectsPageProps {
   selectedProjectId: string;
   envs: Environment[];
   automatedSuites: string[];
+  openCreateSignal: number;
+  seedingDemo: boolean;
   onSelectProject: (id: string) => void;
+  onSeedDemo: () => void;
   onReloadAll: () => Promise<void>;
   onReloadProject: (pid: string) => Promise<void>;
   onRunTriggered: (runId: string) => void;
   onAskConfirm: (title: string, message: string, action: () => Promise<void>) => void;
+  onCopy: (text: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -38,16 +60,19 @@ export function ProjectsPage({
   selectedProjectId,
   envs,
   automatedSuites,
+  openCreateSignal,
+  seedingDemo,
   onSelectProject,
+  onSeedDemo,
   onReloadAll,
   onReloadProject,
   onRunTriggered,
   onAskConfirm,
+  onCopy,
   onNotify,
 }: ProjectsPageProps) {
   const currentProject = projects.find((p) => p.id === selectedProjectId) || null;
 
-  // Drawers
   const [projDrawerOpen, setProjDrawerOpen] = useState(false);
   const [editingProjId, setEditingProjId] = useState<string | null>(null);
   const [projForm, setProjForm] = useState({
@@ -92,6 +117,12 @@ export function ProjectsPage({
     });
     setProjDrawerOpen(true);
   };
+
+  useEffect(() => {
+    if (openCreateSignal > 0) {
+      openCreateProject();
+    }
+  }, [openCreateSignal]);
 
   const openEditProject = (p: Project) => {
     setEditingProjId(p.id);
@@ -153,9 +184,7 @@ export function ProjectsPage({
     setSavingEnv(true);
     const variables: Record<string, string> = {};
     for (const row of kvRows) {
-      if (row.key.trim()) {
-        variables[row.key.trim()] = row.value;
-      }
+      if (row.key.trim()) variables[row.key.trim()] = row.value;
     }
     try {
       if (editingEnvId) {
@@ -189,7 +218,7 @@ export function ProjectsPage({
     try {
       const res = await api.syncManifest(selectedProjectId);
       await onReloadProject(selectedProjectId);
-      onNotify(`已同步 .testops.yaml，更新 ${res.synced_cases} 条自动化用例`);
+      onNotify(`已同步 .testops.yaml，更新 ${res.synced_cases} 条自动化套件`);
     } catch (err) {
       onNotify(`同步失败: ${(err as Error).message}`);
     } finally {
@@ -233,12 +262,11 @@ export function ProjectsPage({
 
   return (
     <div className="space-y-6 max-w-6xl">
-      {/* Header */}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
           <h1 className="text-2xl font-semibold text-white">项目与环境管理</h1>
           <p className="text-sm text-slate-400 mt-0.5">
-            主内容优先 · 统一管理业务仓库、多套测试环境变量与手动触发入口
+            注册 GitHub / GitLab 业务仓库，配置测试环境变量，一键同步 `.testops.yaml` 并触发运行
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -276,6 +304,11 @@ export function ProjectsPage({
                 <div className="flex items-center gap-2 min-w-0">
                   <FolderGit2 className="w-4 h-4 text-indigo-400 shrink-0" />
                   <span className="font-semibold text-white text-sm truncate">{p.name}</span>
+                  {active && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300">
+                      当前
+                    </span>
+                  )}
                 </div>
                 <div
                   className="flex items-center gap-1 shrink-0"
@@ -292,7 +325,7 @@ export function ProjectsPage({
                     onClick={() =>
                       onAskConfirm(
                         `删除项目「${p.name}」`,
-                        '删除后将级联清理该项目下的环境、用例、计划与执行记录，不可恢复。',
+                        '删除后将级联清理该项目下的所有环境、用例、验收计划与执行报告，不可恢复。',
                         async () => {
                           await api.deleteProject(p.id);
                           await onReloadAll();
@@ -307,31 +340,43 @@ export function ProjectsPage({
                   </button>
                 </div>
               </div>
-              <div className="text-xs font-mono text-slate-400 truncate">{p.repo_url}</div>
+              {p.description && <p className="text-xs text-slate-400 line-clamp-2">{p.description}</p>}
+              <div className="text-xs font-mono text-slate-500 truncate">{p.repo_url}</div>
               <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 border-t border-slate-800/80">
                 <span className="uppercase">{p.scm_type}</span>
-                <span>分支: {p.default_branch}</span>
+                <span>默认分支: {p.default_branch}</span>
               </div>
             </div>
           );
         })}
+
         {projects.length === 0 && (
-          <div className="col-span-full bg-surface-900 border border-dashed border-slate-700 rounded-xl p-10 text-center space-y-3">
-            <p className="text-sm text-slate-400">还没有注册任何业务仓库。</p>
-            <ActionButton variant="primary" onClick={openCreateProject}>
-              <Plus className="w-3.5 h-3.5" /> 注册第一个项目
-            </ActionButton>
+          <div className="col-span-full bg-surface-900 border border-dashed border-slate-700 rounded-2xl p-10 text-center space-y-4">
+            <div className="space-y-1">
+              <p className="text-base font-medium text-white">还没有注册任何业务仓库</p>
+              <p className="text-xs text-slate-400">
+                可以直接导入内置体验项目立刻上手，或者手动注册你的 GitHub / GitLab 仓库。
+              </p>
+            </div>
+            <div className="flex items-center justify-center gap-3 flex-wrap">
+              <ActionButton variant="primary" size="md" loading={seedingDemo} onClick={onSeedDemo}>
+                <Rocket className="w-4 h-4" /> 一键导入体验项目
+              </ActionButton>
+              <ActionButton variant="ghost" size="md" onClick={openCreateProject}>
+                <Plus className="w-4 h-4" /> 手动注册项目
+              </ActionButton>
+            </div>
           </div>
         )}
       </div>
 
-      {/* Environments Section for Selected Project */}
+      {/* Environments Section */}
       {currentProject && (
         <div className="bg-surface-900 border border-slate-800 rounded-xl overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-2 text-sm font-medium text-white">
               <Globe className="w-4 h-4 text-sky-400" />
-              <span>{currentProject.name} · 环境与变量配置</span>
+              <span>{currentProject.name} · 测试环境与变量</span>
             </div>
             <ActionButton variant="ghost" size="xs" onClick={openCreateEnv}>
               <Plus className="w-3.5 h-3.5" /> 新建环境
@@ -399,18 +444,37 @@ export function ProjectsPage({
             })}
             {envs.length === 0 && (
               <div className="px-4 py-8 text-center text-xs text-slate-500">
-                暂未配置环境，点击右上角「新建环境」添加测试域名与环境变量（KV）。
+                暂未配置环境，点击右上角「新建环境」添加测试域名与环境变量。
               </div>
             )}
           </div>
         </div>
       )}
 
-      {/* Drawer: Create / Edit Project */}
+      {/* Helpful .testops.yaml snippet when no automated suites are synced yet */}
+      {currentProject && automatedSuites.length === 0 && (
+        <div className="bg-surface-900 border border-slate-800 rounded-xl p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
+              <FileCode2 className="w-4 h-4 text-indigo-400" />
+              如何接入自动化套件？在业务仓库根目录放一个{' '}
+              <code className="text-indigo-300">.testops.yaml</code>，再点右上角「同步 .testops.yaml」
+            </div>
+            <ActionButton variant="ghost" size="xs" onClick={() => onCopy(SAMPLE_MANIFEST)}>
+              <Copy className="w-3 h-3" /> 复制模板
+            </ActionButton>
+          </div>
+          <pre className="text-[11px] font-mono text-slate-300 bg-surface-950 p-3 rounded-lg overflow-x-auto">
+            {SAMPLE_MANIFEST}
+          </pre>
+        </div>
+      )}
+
+      {/* Drawers */}
       <Drawer
         open={projDrawerOpen}
         title={editingProjId ? '编辑项目配置' : '注册业务仓库'}
-        subtitle="支持 GitHub、GitLab（含自建实例 Base URL 规范化）及本地目录"
+        subtitle="支持 GitHub、GitLab（含自建实例）及本地目录"
         onClose={() => setProjDrawerOpen(false)}
       >
         <form onSubmit={handleSaveProject} className="space-y-4 text-sm">
@@ -471,7 +535,7 @@ export function ProjectsPage({
             <label className="text-xs text-slate-400">飞书 Webhook URL（可选）</label>
             <input
               className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono"
-              placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+              placeholder="留空则使用集群默认飞书群"
               value={projForm.feishu_webhook_url}
               onChange={(e) => setProjForm({ ...projForm, feishu_webhook_url: e.target.value })}
             />
@@ -487,11 +551,10 @@ export function ProjectsPage({
         </form>
       </Drawer>
 
-      {/* Drawer: Create / Edit Environment with KV Editor */}
       <Drawer
         open={envDrawerOpen}
         title={editingEnvId ? '编辑环境与变量' : '新建测试环境'}
-        subtitle="环境变量将在 Hurl (--variable) 与 k6 (ENV) 执行时自动注入"
+        subtitle="环境变量将在 Hurl 与 k6 执行时自动注入"
         onClose={() => setEnvDrawerOpen(false)}
       >
         <form onSubmit={handleSaveEnv} className="space-y-4 text-sm">
@@ -586,7 +649,6 @@ export function ProjectsPage({
         </form>
       </Drawer>
 
-      {/* Drawer: Trigger Test Run */}
       <Drawer
         open={triggerDrawerOpen}
         title="触发测试套件（Hurl / k6）"

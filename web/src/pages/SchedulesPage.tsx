@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Clock, Gauge, Plus, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import { ActionButton, Drawer } from '../components/ui';
+import { ActionButton, Drawer, NoProjectEmptyState } from '../components/ui';
 import type { Environment, PerfBaseline, Schedule } from '../types';
 
 interface SchedulesPageProps {
@@ -10,7 +10,10 @@ interface SchedulesPageProps {
   automatedSuites: string[];
   schedules: Schedule[];
   baselines: PerfBaseline[];
+  seedingDemo: boolean;
   onReloadProject: (pid: string) => Promise<void>;
+  onCreateProject: () => void;
+  onSeedDemo: () => void;
   onAskConfirm: (title: string, message: string, action: () => Promise<void>) => void;
   onNotify: (msg: string) => void;
 }
@@ -21,7 +24,10 @@ export function SchedulesPage({
   automatedSuites,
   schedules,
   baselines,
+  seedingDemo,
   onReloadProject,
+  onCreateProject,
+  onSeedDemo,
   onAskConfirm,
   onNotify,
 }: SchedulesPageProps) {
@@ -34,6 +40,18 @@ export function SchedulesPage({
     git_ref: 'main',
     interval_mins: '1440',
   });
+
+  if (!selectedProjectId) {
+    return (
+      <NoProjectEmptyState
+        title="先选择一个项目，再配置定时回归与性能基线"
+        description="支持按小时或每天定时跑 Hurl 回归与 k6 压测，并自动对比已锁定的版本性能基线，发现退化即发飞书告警。"
+        seedingDemo={seedingDemo}
+        onCreateProject={onCreateProject}
+        onSeedDemo={onSeedDemo}
+      />
+    );
+  }
 
   const openCreate = () => {
     setForm({
@@ -48,7 +66,6 @@ export function SchedulesPage({
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedProjectId) return;
     setSaving(true);
     try {
       await api.createSchedule(selectedProjectId, {
@@ -86,7 +103,7 @@ export function SchedulesPage({
             管理周期回归 / 夜间 k6 压测调度，以及已锁定的版本性能基线台账
           </p>
         </div>
-        <ActionButton variant="primary" disabled={!selectedProjectId} onClick={openCreate}>
+        <ActionButton variant="primary" onClick={openCreate}>
           <Plus className="w-3.5 h-3.5" /> 新建定时任务
         </ActionButton>
       </div>
