@@ -439,9 +439,9 @@ func TestSCMDiscoveryStatusReposAndProjectRefs(t *testing.T) {
 		case "/user/repos":
 			_, _ = w.Write([]byte(`[{"name":"testpulse","full_name":"zrz616/testpulse","description":"Git-native testing","html_url":"https://github.com/zrz616/testpulse","default_branch":"main","private":false}]`))
 		case "/repos/zrz616/testpulse/branches":
-			_, _ = w.Write([]byte(`[{"name":"feat/git-manual-cases","commit":{"sha":"abc1234"}},{"name":"main","protected":true,"commit":{"sha":"def5678"}}]`))
+			_, _ = w.Write([]byte(`[{"name":"feat/git-manual-cases","commit":{"sha":"abc1234"}},{"name":"gitops-test","commit":{"sha":"1111111"}},{"name":"gh-pages","commit":{"sha":"2222222"}},{"name":"dependabot/go_modules/foo","commit":{"sha":"3333333"}},{"name":"main","protected":true,"commit":{"sha":"def5678"}}]`))
 		case "/repos/zrz616/testpulse/pulls":
-			_, _ = w.Write([]byte(`[{"number":2,"title":"feat: Git-native YAML manual cases","html_url":"https://github.com/zrz616/testpulse/pull/2","user":{"login":"zrz616"},"head":{"ref":"feat/git-manual-cases","sha":"abc1234"}}]`))
+			_, _ = w.Write([]byte(`[{"number":2,"title":"feat: Git-native YAML manual cases","html_url":"https://github.com/zrz616/testpulse/pull/2","user":{"login":"zrz616"},"head":{"ref":"feat/git-manual-cases","sha":"abc1234"}},{"number":3,"title":"chore(deps): bump foo","html_url":"https://github.com/zrz616/testpulse/pull/3","user":{"login":"dependabot"},"head":{"ref":"dependabot/go_modules/foo","sha":"3333333"}}]`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
