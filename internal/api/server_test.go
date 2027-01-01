@@ -530,6 +530,70 @@ func TestSCMDiscoveryStatusReposAndProjectRefs(t *testing.T) {
 	}
 }
 
+func TestValidateAndImportManualYAML(t *testing.T) {
+	st := store.NewMemoryStore()
+	cfg := config.Config{ExecutorMode: "native"}
+	orch := service.NewOrchestrator(cfg, st)
+	srv := NewServer(st, orch, nil)
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// 1. Validate valid manual YAML
+	var valOK struct {
+		Valid bool `json:"valid"`
+		Count int  `json:"count"`
+	}
+	postJSON(t, ts.URL+"/api/v1/validate/yaml", map[string]any{
+		"kind": "manual",
+		"content": `module: 登录
+cases:
+  - id: c1
+    title: 正常登录
+    priority: P0
+    steps:
+      - action: 输入正确账号密码
+        expected: 跳转到首页`,
+	}, http.StatusOK, &valOK)
+	if !valOK.Valid || valOK.Count != 1 {
+		t.Fatalf("expected valid=true count=1, got %+v", valOK)
+	}
+
+	// 2. Validate invalid manifest YAML returns valid=false with clear error
+	var valBad struct {
+		Valid bool   `json:"valid"`
+		Error string `json:"error"`
+	}
+	postJSON(t, ts.URL+"/api/v1/validate/yaml", map[string]any{
+		"kind":    "manifest",
+		"content": "version: 1\nsuites: []\n",
+	}, http.StatusOK, &valBad)
+	if valBad.Valid || valBad.Error == "" {
+		t.Fatalf("expected valid=false with error, got %+v", valBad)
+	}
+
+	// 3. Import manual YAML directly into project
+	var proj domain.Project
+	postJSON(t, ts.URL+"/api/v1/projects", map[string]any{
+		"name":     "yaml-import-demo",
+		"scm_type": "local",
+		"repo_url": t.TempDir(),
+	}, http.StatusCreated, &proj)
+
+	var impOut struct {
+		Imported int `json:"imported"`
+	}
+	postJSON(t, ts.URL+"/api/v1/projects/"+proj.ID+"/cases/import-yaml", map[string]any{
+		"content": `module: 订单
+cases:
+  - id: o1
+    title: 创建订单校验
+    priority: P1`,
+	}, http.StatusCreated, &impOut)
+	if impOut.Imported != 1 {
+		t.Fatalf("expected 1 imported case, got %+v", impOut)
+	}
+}
+
 func postJSON(t *testing.T, url string, body any, wantStatus int, dst any) {
 	t.Helper()
 	var raw []byte

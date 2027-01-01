@@ -101,6 +101,29 @@ export const api = {
     request<void>(`/api/v1/projects/${id}`, { method: 'DELETE' }),
   listProjectRefs: (projectId: string) =>
     request<ProjectRefs>(`/api/v1/projects/${projectId}/refs`),
+  getProjectFile: (projectId: string, path: string, ref = '') => {
+    const params = new URLSearchParams({ path });
+    if (ref.trim()) params.set('ref', ref.trim());
+    return request<{ path: string; ref: string; content: string }>(
+      `/api/v1/projects/${projectId}/file?${params.toString()}`,
+    );
+  },
+  validateYaml: (kind: 'manifest' | 'manual', content: string, path = '') =>
+    request<{ valid: boolean; error?: string; suites?: number; count?: number }>(
+      '/api/v1/validate/yaml',
+      {
+        method: 'POST',
+        body: JSON.stringify({ kind, content, path }),
+      },
+    ),
+  importManualYaml: (projectId: string, content: string, path = '') =>
+    request<{ imported: number; cases: TestCase[] }>(
+      `/api/v1/projects/${projectId}/cases/import-yaml`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ content, path }),
+      },
+    ),
   syncManifest: (projectId: string, ref = '') =>
     request<{
       manifest?: unknown;

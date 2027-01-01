@@ -17,6 +17,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../api';
+import { CodeBlock } from '../components/CodeBlock';
+import { LazyYamlEditor } from '../components/LazyYamlEditor';
 import { ActionButton, Drawer } from '../components/ui';
 import type {
   Environment,
@@ -130,6 +132,53 @@ export function ProjectsPage({
   });
   const [triggering, setTriggering] = useState(false);
   const [syncing, setSyncing] = useState(false);
+
+  // .testops.yaml Viewer / Validator Drawer (lazy CodeMirror 6)
+  const [manifestDrawerOpen, setManifestDrawerOpen] = useState(false);
+  const [manifestYaml, setManifestYaml] = useState(SAMPLE_MANIFEST);
+  const [manifestSourceNote, setManifestSourceNote] = useState('');
+  const [loadingManifest, setLoadingManifest] = useState(false);
+  const [validatingManifest, setValidatingManifest] = useState(false);
+  const [manifestCheck, setManifestCheck] = useState<{
+    valid: boolean;
+    message: string;
+  } | null>(null);
+
+  const openManifestEditor = async () => {
+    if (!selectedProjectId) return;
+    setManifestDrawerOpen(true);
+    setManifestCheck(null);
+    setLoadingManifest(true);
+    try {
+      const file = await api.getProjectFile(selectedProjectId, '.testops.yaml', selectedRef);
+      setManifestYaml(file.content);
+      setManifestSourceNote(`已从分支 ${file.ref} 读取 ${file.path}`);
+    } catch {
+      setManifestYaml(SAMPLE_MANIFEST);
+      setManifestSourceNote(`分支 ${selectedRef || 'main'} 尚未检测到 .testops.yaml，已加载推荐模板供编辑校验`);
+    } finally {
+      setLoadingManifest(false);
+    }
+  };
+
+  const handleValidateManifest = async () => {
+    setValidatingManifest(true);
+    try {
+      const res = await api.validateYaml('manifest', manifestYaml);
+      if (res.valid) {
+        setManifestCheck({
+          valid: true,
+          message: `校验通过：共解析出 ${res.suites ?? 0} 个自动化套件`,
+        });
+      } else {
+        setManifestCheck({ valid: false, message: res.error || 'YAML 校验失败' });
+      }
+    } catch (err) {
+      setManifestCheck({ valid: false, message: (err as Error).message });
+    } finally {
+      setValidatingManifest(false);
+    }
+  };
 
   const fetchSCMRepos = async (provider: 'github' | 'gitlab', query = '') => {
     setLoadingRepos(true);
@@ -376,9 +425,12 @@ export function ProjectsPage({
             注册 GitHub / GitLab 业务仓库，配置测试环境变量，一键同步 `.testops.yaml` 并触发运行
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           {currentProject && (
             <>
+              <ActionButton variant="ghost" onClick={openManifestEditor}>
+                <FileCode2 className="w-3.5 h-3.5 text-sky-400" /> 查看 / 校验 .testops.yaml
+              </ActionButton>
               <ActionButton variant="ghost" loading={syncing} onClick={handleSyncManifest}>
                 <RefreshCw className="w-3.5 h-3.5" /> 同步 .testops.yaml
               </ActionButton>
@@ -566,19 +618,22 @@ export function ProjectsPage({
       {/* Helpful .testops.yaml snippet when no automated suites are synced yet */}
       {currentProject && automatedSuites.length === 0 && (
         <div className="bg-surface-900 border border-slate-800 rounded-xl p-4 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
-              <FileCode2 className="w-4 h-4 text-indigo-400" />
+              <FileCode2 className="w-4 h-4 text-sky-400" />
               如何接入自动化套件？在业务仓库根目录放一个{' '}
-              <code className="text-indigo-300">.testops.yaml</code>，再点右上角「同步 .testops.yaml」
+              <code className="text-sky-300">.testops.yaml</code>，再点右上角「同步 .testops.yaml」
             </div>
-            <ActionButton variant="ghost" size="xs" onClick={() => onCopy(SAMPLE_MANIFEST)}>
-              <Copy className="w-3 h-3" /> 复制模板
+            <ActionButton variant="ghost" size="xs" onClick={openManifestEditor}>
+              <FileCode2 className="w-3 h-3" /> 在 YAML 编辑器中调试
             </ActionButton>
           </div>
-          <pre className="text-[11px] font-mono text-slate-300 bg-surface-950 p-3 rounded-lg overflow-x-auto">
-            {SAMPLE_MANIFEST}
-          </pre>
+          <CodeBlock
+            code={SAMPLE_MANIFEST}
+            language="yaml"
+            title=".testops.yaml（推荐模板）"
+            onCopy={onCopy}
+          />
         </div>
       )}
 
@@ -956,6 +1011,63 @@ export function ProjectsPage({
             </ActionButton>
           </div>
         </form>
+      </Drawer>
+
+      <Drawer
+        open={manifestDrawerOpen}
+        title=".testops.yaml 查看与在线校验"
+        subtitle={manifestSourceNote || '支持语法高亮、Tab 缩进与后端实时校验'}
+        onClose={() => setManifestDrawerOpen(false)}
+      >
+        <div className="space-y-3 text-xs">
+          {loadingManifest ? (
+            <div className="py-10 text-center text-slate-400 font-mono">
+              正在从分支 {selectedRef || 'main'} 读取 .testops.yaml...
+            </div>
+          ) : (
+            <LazyYamlEditor
+              value={manifestYaml}
+              onChange={(val) => {
+                setManifestYaml(val);
+                if (manifestCheck) setManifestCheck(null);
+              }}
+              minHeight="320px"
+              maxHeight="480px"
+            />
+          )}
+
+          {manifestCheck && (
+            <div
+              className={`rounded-lg px-3 py-2 border font-mono ${
+                manifestCheck.valid
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+              }`}
+            >
+              {manifestCheck.valid ? '✓ ' : '✗ '}
+              {manifestCheck.message}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
+            <span className="text-[11px] text-slate-500">
+              提示：改好并校验通过后，复制保存到仓库根目录并提交 PR 即可生效
+            </span>
+            <div className="flex items-center gap-2">
+              <ActionButton variant="ghost" size="xs" onClick={() => onCopy(manifestYaml)}>
+                <Copy className="w-3 h-3" /> 复制 YAML
+              </ActionButton>
+              <ActionButton
+                variant="primary"
+                size="xs"
+                loading={validatingManifest}
+                onClick={handleValidateManifest}
+              >
+                <CheckCircle2 className="w-3 h-3" /> 校验语法
+              </ActionButton>
+            </div>
+          </div>
+        </div>
       </Drawer>
 
       <Drawer
