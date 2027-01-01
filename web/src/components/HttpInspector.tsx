@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { Copy } from 'lucide-react';
 import type { AssertionResult, HTTPSnapshot } from '../types';
+import { CodeBlock } from './CodeBlock';
 
 type InspectorTab = 'assertions' | 'response' | 'request' | 'headers' | 'curl';
 
@@ -103,9 +103,15 @@ export function HttpInspector({
               </div>
             ))}
             {rawOutput && (
-              <pre className="mt-2 p-2.5 rounded bg-surface-900 text-[11px] text-slate-300 overflow-x-auto max-h-48">
-                {rawOutput}
-              </pre>
+              <div className="mt-2">
+                <CodeBlock
+                  code={rawOutput}
+                  language="log"
+                  title="Runner 原始输出"
+                  maxHeightClass="max-h-48"
+                  onCopy={onCopy}
+                />
+              </div>
             )}
           </div>
         )}
@@ -125,18 +131,14 @@ export function HttpInspector({
                   {http.status_code || 'N/A'}
                 </strong>
               </span>
-              {formattedResp && (
-                <button
-                  onClick={() => onCopy(formattedResp)}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface-800 hover:bg-surface-700 text-slate-300"
-                >
-                  <Copy className="w-3 h-3" /> 复制 Body
-                </button>
-              )}
             </div>
-            <pre className="p-2.5 rounded bg-surface-900 text-[11px] text-slate-200 overflow-x-auto max-h-64 whitespace-pre-wrap break-all">
-              {formattedResp || '(empty response body)'}
-            </pre>
+            <CodeBlock
+              code={formattedResp || '(empty response body)'}
+              language={formattedResp.trim().startsWith('{') || formattedResp.trim().startsWith('[') ? 'json' : 'text'}
+              title="Response Body"
+              maxHeightClass="max-h-64"
+              onCopy={onCopy}
+            />
           </div>
         )}
 
@@ -145,9 +147,13 @@ export function HttpInspector({
             <div className="text-[11px] text-slate-300 break-all">
               <span className="text-indigo-300 font-semibold">{http.method}</span> {http.url}
             </div>
-            <pre className="p-2.5 rounded bg-surface-900 text-[11px] text-slate-200 overflow-x-auto max-h-56 whitespace-pre-wrap break-all">
-              {formattedReq || '(no request body)'}
-            </pre>
+            <CodeBlock
+              code={formattedReq || '(no request body)'}
+              language={formattedReq.trim().startsWith('{') || formattedReq.trim().startsWith('[') ? 'json' : 'text'}
+              title="Request Body"
+              maxHeightClass="max-h-56"
+              onCopy={onCopy}
+            />
           </div>
         )}
 
@@ -191,19 +197,14 @@ export function HttpInspector({
         )}
 
         {activeTab === 'curl' && http?.curl_command && (
-          <div className="space-y-2">
-            <div className="flex justify-end">
-              <button
-                onClick={() => onCopy(http.curl_command!)}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface-800 hover:bg-surface-700 text-slate-300 text-[11px]"
-              >
-                <Copy className="w-3 h-3" /> 复制 cURL
-              </button>
-            </div>
-            <pre className="p-2.5 rounded bg-surface-900 text-[11px] text-emerald-200 overflow-x-auto whitespace-pre-wrap break-all">
-              {http.curl_command}
-            </pre>
-          </div>
+          <CodeBlock
+            code={http.curl_command}
+            language="bash"
+            title="一键复现 cURL"
+            showLineNumbers={false}
+            maxHeightClass="max-h-56"
+            onCopy={onCopy}
+          />
         )}
       </div>
     </div>

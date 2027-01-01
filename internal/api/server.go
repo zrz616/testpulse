@@ -47,8 +47,12 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("PUT /api/v1/projects/{id}", s.handleUpdateProject)
 	mux.HandleFunc("DELETE /api/v1/projects/{id}", s.handleDeleteProject)
 	mux.HandleFunc("GET /api/v1/projects/{id}/refs", s.handleListProjectRefs)
+	mux.HandleFunc("GET /api/v1/projects/{id}/file", s.handleGetProjectFile)
 	mux.HandleFunc("POST /api/v1/projects/{id}/sync", s.handleSyncManifest)
 	mux.HandleFunc("POST /api/v1/projects/{id}/junit", s.handleIngestJUnit)
+
+	// YAML Validation
+	mux.HandleFunc("POST /api/v1/validate/yaml", s.handleValidateYAML)
 
 	// Environments
 	mux.HandleFunc("GET /api/v1/projects/{id}/environments", s.handleListEnvironments)
@@ -59,6 +63,7 @@ func (s *Server) Routes() http.Handler {
 	// Test Cases
 	mux.HandleFunc("GET /api/v1/projects/{id}/cases", s.handleListCases)
 	mux.HandleFunc("POST /api/v1/projects/{id}/cases", s.handleCreateCase)
+	mux.HandleFunc("POST /api/v1/projects/{id}/cases/import-yaml", s.handleImportManualYAML)
 	mux.HandleFunc("PUT /api/v1/cases/{id}", s.handleUpdateCase)
 	mux.HandleFunc("DELETE /api/v1/cases/{id}", s.handleDeleteCase)
 
@@ -330,6 +335,140 @@ func (s *Server) handleListProjectRefs(w http.ResponseWriter, r *http.Request) {
 		DefaultBranch: defBranch,
 		Branches:      branches,
 		PullRequests:  prs,
+	})
+}
+
+func (s *Server) handleGetProjectFile(w http.ResponseWriter, r *http.Request) {
+	project, err := s.Store.GetProject(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	filePath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if filePath == "" {
+		filePath = ".testops.yaml"
+	}
+	// Strip optional #case-id fragment from Git YAML source_path values
+	if idx := strings.Index(filePath, "#"); idx >= 0 {
+		filePath = filePath[:idx]
+	}
+	if strings.Contains(filePath, "..") || strings.HasPrefix(filePath, "/") {
+		writeBadRequest(w, "invalid file path")
+		return
+	}
+	ref := strings.TrimSpace(r.URL.Query().Get("ref"))
+	if ref == "" {
+		ref = project.DefaultBranch
+	}
+	if ref == "" {
+		ref = "main"
+	}
+	provider, err := s.Orch.SCM.ForProject(project)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	raw, err := provider.FetchFile(r.Context(), ref, filePath)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":    filePath,
+		"ref":     ref,
+		"content": string(raw),
+	})
+}
+
+func (s *Server) handleValidateYAML(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Kind    string `json:"kind"` // "manifest" | "manual"
+		Content string `json:"content"`
+		Path    string `json:"path"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeBadRequest(w, err.Error())
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(req.Kind)) {
+	case "manifest":
+		m, err := domain.ParseManifest([]byte(req.Content))
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"valid": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"valid":    true,
+			"suites":   len(m.Suites),
+			"manifest": m,
+		})
+	case "manual", "":
+		rel := strings.TrimSpace(req.Path)
+		if rel == "" {
+			rel = "tests/manual/custom.yaml"
+		}
+		cases, err := domain.ParseManualCaseYAML([]byte(req.Content), rel)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"valid": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"valid": true,
+			"count": len(cases),
+			"cases": cases,
+		})
+	default:
+		writeBadRequest(w, "kind must be 'manifest' or 'manual'")
+	}
+}
+
+func (s *Server) handleImportManualYAML(w http.ResponseWriter, r *http.Request) {
+	projectID := r.PathValue("id")
+	if _, err := s.Store.GetProject(r.Context(), projectID); err != nil {
+		writeErr(w, err)
+		return
+	}
+	var req struct {
+		Content string `json:"content"`
+		Path    string `json:"path"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeBadRequest(w, err.Error())
+		return
+	}
+	rel := strings.TrimSpace(req.Path)
+	useGitUpsert := rel != ""
+	if rel == "" {
+		rel = "manual.yaml"
+	}
+	parsed, err := domain.ParseManualCaseYAML([]byte(req.Content), rel)
+	if err != nil {
+		writeBadRequest(w, err.Error())
+		return
+	}
+	imported := make([]domain.TestCase, 0, len(parsed))
+	for _, tc := range parsed {
+		tc.ProjectID = projectID
+		if useGitUpsert {
+			saved, uErr := s.Store.UpsertGitManualCase(r.Context(), tc)
+			if uErr != nil {
+				writeErr(w, uErr)
+				return
+			}
+			imported = append(imported, saved)
+		} else {
+			tc.SourcePath = ""
+			saved, cErr := s.Store.CreateTestCase(r.Context(), tc)
+			if cErr != nil {
+				writeErr(w, cErr)
+				return
+			}
+			imported = append(imported, saved)
+		}
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"imported": len(imported),
+		"cases":    imported,
 	})
 }
 

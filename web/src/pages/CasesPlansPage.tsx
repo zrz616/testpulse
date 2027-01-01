@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bug,
+  CheckCircle2,
   ClipboardCheck,
   Copy,
   FileCode2,
@@ -11,8 +12,11 @@ import {
   RefreshCw,
   Send,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { api } from '../api';
+import { CodeBlock } from '../components/CodeBlock';
+import { LazyYamlEditor } from '../components/LazyYamlEditor';
 import { ActionButton, Drawer, NoProjectEmptyState, StatusBadge } from '../components/ui';
 import type {
   ManualStatus,
@@ -107,9 +111,17 @@ export function CasesPlansPage({
   });
   const [savingCase, setSavingCase] = useState(false);
 
-  // Git YAML sync bar in Case Catalog (synced with global branch selector)
+  // Git YAML sync bar & YAML Editor Drawer (lazy CodeMirror 6)
   const [syncingGit, setSyncingGit] = useState(false);
   const [showYamlGuide, setShowYamlGuide] = useState(false);
+  const [yamlDrawerOpen, setYamlDrawerOpen] = useState(false);
+  const [yamlDrawerTitle, setYamlDrawerTitle] = useState('YAML 手工用例编写与导入');
+  const [yamlDrawerSub, setYamlDrawerSub] = useState('');
+  const [yamlEditorText, setYamlEditorText] = useState(SAMPLE_MANUAL_YAML);
+  const [yamlLoadingFile, setYamlLoadingFile] = useState(false);
+  const [yamlValidating, setYamlValidating] = useState(false);
+  const [yamlImporting, setYamlImporting] = useState(false);
+  const [yamlCheck, setYamlCheck] = useState<{ valid: boolean; message: string } | null>(null);
 
   // Create Plan Drawer with selectable case subset + Git branch sync
   const [planDrawerOpen, setPlanDrawerOpen] = useState(false);
@@ -213,6 +225,72 @@ export function CasesPlansPage({
       onNotify(`从 Git 同步失败: ${(err as Error).message}`);
     } finally {
       setSyncingGit(false);
+    }
+  };
+
+  const openYamlWorkbench = () => {
+    setYamlDrawerTitle('YAML 手工用例编写与导入');
+    setYamlDrawerSub('带语法高亮与 Tab 缩进，可实时校验后直接导入用例库，或复制提交到 Git 仓库');
+    setYamlEditorText(SAMPLE_MANUAL_YAML);
+    setYamlCheck(null);
+    setYamlLoadingFile(false);
+    setYamlDrawerOpen(true);
+  };
+
+  const openRepoYamlFile = async (sourcePath: string) => {
+    if (!selectedProjectId || !sourcePath) return;
+    const cleanPath = sourcePath.split('#')[0];
+    setYamlDrawerTitle(`查看仓库 YAML：${cleanPath}`);
+    setYamlDrawerSub(`分支：${selectedRef || 'main'}（可在编辑器中试改、校验并复制）`);
+    setYamlCheck(null);
+    setYamlLoadingFile(true);
+    setYamlDrawerOpen(true);
+    try {
+      const file = await api.getProjectFile(selectedProjectId, cleanPath, selectedRef);
+      setYamlEditorText(file.content);
+    } catch (err) {
+      setYamlEditorText(SAMPLE_MANUAL_YAML);
+      setYamlCheck({
+        valid: false,
+        message: `读取 ${cleanPath} 失败: ${(err as Error).message}`,
+      });
+    } finally {
+      setYamlLoadingFile(false);
+    }
+  };
+
+  const handleValidateManualYaml = async () => {
+    setYamlValidating(true);
+    try {
+      const res = await api.validateYaml('manual', yamlEditorText);
+      if (res.valid) {
+        setYamlCheck({
+          valid: true,
+          message: `校验通过：共解析出 ${res.count ?? 0} 条手工用例`,
+        });
+      } else {
+        setYamlCheck({ valid: false, message: res.error || 'YAML 格式不合法' });
+      }
+    } catch (err) {
+      setYamlCheck({ valid: false, message: (err as Error).message });
+    } finally {
+      setYamlValidating(false);
+    }
+  };
+
+  const handleImportManualYaml = async () => {
+    if (!selectedProjectId) return;
+    setYamlImporting(true);
+    try {
+      const res = await api.importManualYaml(selectedProjectId, yamlEditorText);
+      await onReloadProject(selectedProjectId);
+      setYamlDrawerOpen(false);
+      setSubTab('cases');
+      onNotify(`已从 YAML 成功导入 ${res.imported} 条手工用例`);
+    } catch (err) {
+      setYamlCheck({ valid: false, message: (err as Error).message });
+    } finally {
+      setYamlImporting(false);
     }
   };
 
@@ -373,7 +451,10 @@ export function CasesPlansPage({
             在「用例库」维护验证步骤，在「人工验收计划」里逐条打勾、记备注、提 Issue 并回写 PR/飞书
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <ActionButton variant="ghost" onClick={openYamlWorkbench}>
+            <FileCode2 className="w-3.5 h-3.5 text-sky-400" /> YAML 编写 / 导入
+          </ActionButton>
           <ActionButton variant="ghost" onClick={openCreateCase}>
             <Plus className="w-3.5 h-3.5" /> 新建手工用例
           </ActionButton>
@@ -533,12 +614,14 @@ export function CasesPlansPage({
                                   {item.case_title}
                                 </span>
                                 {sourcePath && item.kind === 'manual' && (
-                                  <span
-                                    title={`来自 Git YAML 快照：${sourcePath}`}
-                                    className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono"
+                                  <button
+                                    type="button"
+                                    onClick={() => openRepoYamlFile(sourcePath)}
+                                    title={`点击查看仓库 YAML 源文件：${sourcePath}`}
+                                    className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono hover:bg-emerald-500/25 transition"
                                   >
                                     <GitBranch className="w-2.5 h-2.5" /> {sourcePath}
-                                  </span>
+                                  </button>
                                 )}
                               </div>
                               {steps && steps.length > 0 && (
@@ -746,9 +829,14 @@ export function CasesPlansPage({
                             <Copy className="w-3 h-3" /> 复制结论 Markdown
                           </ActionButton>
                         </div>
-                        <pre className="text-[11px] font-mono text-slate-300 bg-surface-950 p-2.5 rounded overflow-x-auto max-h-40 whitespace-pre-wrap">
-                          {publishResult.markdown}
-                        </pre>
+                        <CodeBlock
+                          code={publishResult.markdown}
+                          language="markdown"
+                          title="QA 验收结论 Markdown"
+                          showLineNumbers={false}
+                          maxHeightClass="max-h-48"
+                          onCopy={onCopy}
+                        />
                       </div>
                     )}
                   </div>
@@ -804,24 +892,23 @@ export function CasesPlansPage({
             </div>
 
             {showYamlGuide && (
-              <div className="px-4 py-3 bg-surface-950/80 border-b border-slate-800 space-y-2 text-xs">
+              <div className="px-4 py-3 bg-surface-950/80 border-b border-slate-800 space-y-2.5 text-xs">
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <span className="text-slate-300">
                     在业务仓库新增 <code className="text-emerald-300">tests/manual/auth.yaml</code>
                     （可在 <code className="text-slate-200">.testops.yaml</code> 中用{' '}
                     <code className="text-slate-200">manual_path</code> 自定义目录），提交 PR 后即可按分支同步与生成验收快照：
                   </span>
-                  <ActionButton
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => onCopy(SAMPLE_MANUAL_YAML)}
-                  >
-                    <Copy className="w-3 h-3" /> 复制 YAML 模板
+                  <ActionButton variant="primary" size="xs" onClick={openYamlWorkbench}>
+                    <FileCode2 className="w-3 h-3" /> 在 YAML 编辑器中编写/导入
                   </ActionButton>
                 </div>
-                <pre className="font-mono text-[11px] text-slate-300 bg-surface-900 border border-slate-800 rounded-lg p-3 overflow-x-auto">
-                  {SAMPLE_MANUAL_YAML}
-                </pre>
+                <CodeBlock
+                  code={SAMPLE_MANUAL_YAML}
+                  language="yaml"
+                  title="tests/manual/auth.yaml（示例模板）"
+                  onCopy={onCopy}
+                />
               </div>
             )}
 
@@ -845,9 +932,14 @@ export function CasesPlansPage({
                             仓库自动化
                           </span>
                         ) : isGitManual ? (
-                          <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono">
+                          <button
+                            type="button"
+                            onClick={() => tc.source_path && openRepoYamlFile(tc.source_path)}
+                            title="点击查看仓库 YAML 源文件"
+                            className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono hover:bg-emerald-500/25 transition"
+                          >
                             <GitBranch className="w-2.5 h-2.5" /> Git YAML · {tc.source_path}
-                          </span>
+                          </button>
                         ) : (
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface-800 border border-slate-700 text-slate-400">
                             Web 手工
@@ -911,6 +1003,69 @@ export function CasesPlansPage({
           </div>
         </div>
       )}
+
+      {/* Drawer: CodeMirror 6 YAML Workbench & Repo File Viewer */}
+      <Drawer
+        open={yamlDrawerOpen}
+        title={yamlDrawerTitle}
+        subtitle={yamlDrawerSub}
+        onClose={() => setYamlDrawerOpen(false)}
+      >
+        <div className="space-y-3 text-xs">
+          {yamlLoadingFile ? (
+            <div className="py-10 text-center text-slate-400 font-mono">
+              正在从分支 {selectedRef || 'main'} 加载 YAML 源文件...
+            </div>
+          ) : (
+            <LazyYamlEditor
+              value={yamlEditorText}
+              onChange={(val) => {
+                setYamlEditorText(val);
+                if (yamlCheck) setYamlCheck(null);
+              }}
+              minHeight="320px"
+              maxHeight="480px"
+            />
+          )}
+
+          {yamlCheck && (
+            <div
+              className={`rounded-lg px-3 py-2 border font-mono ${
+                yamlCheck.valid
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+              }`}
+            >
+              {yamlCheck.valid ? '✓ ' : '✗ '}
+              {yamlCheck.message}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
+            <ActionButton variant="ghost" size="xs" onClick={() => onCopy(yamlEditorText)}>
+              <Copy className="w-3 h-3" /> 复制 YAML
+            </ActionButton>
+            <div className="flex items-center gap-2">
+              <ActionButton
+                variant="ghost"
+                size="xs"
+                loading={yamlValidating}
+                onClick={handleValidateManualYaml}
+              >
+                <CheckCircle2 className="w-3 h-3 text-sky-400" /> 校验语法
+              </ActionButton>
+              <ActionButton
+                variant="success"
+                size="xs"
+                loading={yamlImporting}
+                onClick={handleImportManualYaml}
+              >
+                <Upload className="w-3 h-3" /> 导入到当前用例库
+              </ActionButton>
+            </div>
+          </div>
+        </div>
+      </Drawer>
 
       {/* Drawer: Create / Edit Manual Case */}
       <Drawer

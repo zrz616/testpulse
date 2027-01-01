@@ -14,6 +14,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api, buildEventsUrl } from '../api';
+import { CodeBlock } from '../components/CodeBlock';
 import { HttpInspector } from '../components/HttpInspector';
 import { ActionButton, NoProjectEmptyState, StatusBadge } from '../components/ui';
 import type { RunResult, TestRun } from '../types';
@@ -524,16 +525,19 @@ export function RunsPage({
               </div>
 
               {(runDetail.run.logs || liveLogs.length > 0) && (
-                <div className="bg-surface-900 border border-slate-800 rounded-xl p-4">
-                  <div className="text-xs font-medium text-slate-400 mb-2 flex items-center justify-between">
-                    <span>执行日志</span>
-                    {(runDetail.run.status === 'queued' || runDetail.run.status === 'running') && (
-                      <span className="text-sky-400 animate-pulse">● SSE 实时流</span>
-                    )}
-                  </div>
-                  <pre className="text-xs font-mono text-slate-300 bg-surface-950 p-3 rounded-lg overflow-x-auto max-h-60">
-                    {runDetail.run.logs || liveLogs.join('\n')}
-                  </pre>
+                <div className="space-y-1.5">
+                  {(runDetail.run.status === 'queued' || runDetail.run.status === 'running') && (
+                    <div className="flex justify-end text-xs text-sky-400 animate-pulse">
+                      ● SSE 实时日志流
+                    </div>
+                  )}
+                  <CodeBlock
+                    code={runDetail.run.logs || liveLogs.join('\n')}
+                    language="log"
+                    title="执行日志"
+                    maxHeightClass="max-h-64"
+                    onCopy={onCopy}
+                  />
                 </div>
               )}
             </>
