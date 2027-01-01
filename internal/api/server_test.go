@@ -300,6 +300,236 @@ func TestAPIKeyAuthAndWebhookDispatch(t *testing.T) {
 	cancelResp.Body.Close()
 }
 
+func TestGitManualCasesSyncAndBranchSnapshotIsolation(t *testing.T) {
+	st := store.NewMemoryStore()
+	cfg := config.Config{ExecutorMode: "native", PublicURL: "http://localhost:8080"}
+	orch := service.NewOrchestrator(cfg, st)
+	srv := NewServer(st, orch, nil)
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	repoDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(repoDir, "tests/api/smoke"), 0755)
+	_ = os.MkdirAll(filepath.Join(repoDir, "tests/manual"), 0755)
+	_ = os.WriteFile(filepath.Join(repoDir, ".testops.yaml"), []byte(`
+version: 1
+manual_path: tests/manual
+suites:
+  - id: smoke-api
+    name: Smoke API
+    type: hurl
+    path: tests/api/smoke
+    tags: [smoke]
+`), 0644)
+	_ = os.WriteFile(filepath.Join(repoDir, "tests/manual/auth.yaml"), []byte(`
+module: 认证模块
+cases:
+  - id: login-1
+    title: 错误密码登录校验 v1
+    priority: P0
+    tags: [auth]
+    steps:
+      - action: 输入错误密码
+        expected: 返回 401 且界面提示清晰
+`), 0644)
+
+	var proj domain.Project
+	postJSON(t, ts.URL+"/api/v1/projects", map[string]any{
+		"name":     "git-manual-demo",
+		"scm_type": "local",
+		"repo_url": repoDir,
+	}, http.StatusCreated, &proj)
+
+	// Add a Web ad-hoc manual case (source_path == "")
+	var webCase domain.TestCase
+	postJSON(t, ts.URL+"/api/v1/projects/"+proj.ID+"/cases", map[string]any{
+		"module_path": "临时检查",
+		"title":       "Web 临时验收项",
+		"priority":    "P1",
+	}, http.StatusCreated, &webCase)
+
+	// 1. Sync from Git: should import 1 automated + 1 Git manual YAML without touching webCase
+	var syncResp service.SyncResult
+	postJSON(t, ts.URL+"/api/v1/projects/"+proj.ID+"/sync?ref=main", nil, http.StatusOK, &syncResp)
+	if syncResp.SyncedAutomated != 1 || syncResp.SyncedManual != 1 || syncResp.SyncedCases != 2 {
+		t.Fatalf("unexpected sync result: %+v", syncResp)
+	}
+
+	// 2. Create Plan A with sync_from_git=true + webCase
+	var planA domain.TestPlan
+	postJSON(t, ts.URL+"/api/v1/projects/"+proj.ID+"/plans", map[string]any{
+		"name":          "PR #10 验收（v1）",
+		"git_ref":       "main",
+		"sync_from_git": true,
+		"case_ids":      []string{webCase.ID},
+	}, http.StatusCreated, &planA)
+
+	// 3. Mutate tests/manual/auth.yaml to v2 (simulating another branch)
+	_ = os.WriteFile(filepath.Join(repoDir, "tests/manual/auth.yaml"), []byte(`
+module: 认证模块
+cases:
+  - id: login-1
+    title: 错误密码登录与风控校验 v2
+    priority: P0
+    tags: [auth, security]
+    steps:
+      - action: 输入错误密码
+        expected: 返回 401 且界面提示清晰
+      - action: 连续输错 5 次
+        expected: 触发风控限流
+`), 0644)
+
+	// 4. Create Plan B with sync_from_git=true (empty case_ids)
+	var planB domain.TestPlan
+	postJSON(t, ts.URL+"/api/v1/projects/"+proj.ID+"/plans", map[string]any{
+		"name":          "PR #11 验收（v2）",
+		"git_ref":       "feat/risk-control",
+		"sync_from_git": true,
+	}, http.StatusCreated, &planB)
+
+	// 5. Verify Plan A kept its v1 snapshot while Plan B has v2!
+	getPlanItems := func(planID string) []domain.PlanItem {
+		resp, err := http.Get(ts.URL + "/api/v1/plans/" + planID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var d struct {
+			Items []domain.PlanItem `json:"items"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&d)
+		return d.Items
+	}
+
+	itemsA := getPlanItems(planA.ID)
+	if len(itemsA) != 2 {
+		t.Fatalf("expected 2 items in planA (1 git + 1 web), got %d", len(itemsA))
+	}
+	var gitItemA *domain.PlanItem
+	for i := range itemsA {
+		if itemsA[i].SourcePath == "tests/manual/auth.yaml#login-1" {
+			gitItemA = &itemsA[i]
+		}
+	}
+	if gitItemA == nil || gitItemA.CaseTitle != "错误密码登录校验 v1" || len(gitItemA.Steps) != 1 {
+		t.Fatalf("planA snapshot was clobbered or missing: %+v", gitItemA)
+	}
+
+	itemsB := getPlanItems(planB.ID)
+	if len(itemsB) != 1 || itemsB[0].CaseTitle != "错误密码登录与风控校验 v2" || len(itemsB[0].Steps) != 2 {
+		t.Fatalf("planB did not capture v2 snapshot: %+v", itemsB)
+	}
+
+	// 6. Verify test_cases catalog was upserted in place (still 3 total: 1 automated + 1 git manual + 1 web manual)
+	casesResp, _ := http.Get(ts.URL + "/api/v1/projects/" + proj.ID + "/cases")
+	defer casesResp.Body.Close()
+	var allCases []domain.TestCase
+	_ = json.NewDecoder(casesResp.Body).Decode(&allCases)
+	if len(allCases) != 3 {
+		t.Fatalf("expected 3 total cases after upsert, got %d", len(allCases))
+	}
+}
+
+func TestSCMDiscoveryStatusReposAndProjectRefs(t *testing.T) {
+	mockGitHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/user":
+			_, _ = w.Write([]byte(`{"login":"zrz616"}`))
+		case "/user/repos":
+			_, _ = w.Write([]byte(`[{"name":"testpulse","full_name":"zrz616/testpulse","description":"Git-native testing","html_url":"https://github.com/zrz616/testpulse","default_branch":"main","private":false}]`))
+		case "/repos/zrz616/testpulse/branches":
+			_, _ = w.Write([]byte(`[{"name":"feat/git-manual-cases","commit":{"sha":"abc1234"}},{"name":"gitops-test","commit":{"sha":"1111111"}},{"name":"gh-pages","commit":{"sha":"2222222"}},{"name":"dependabot/go_modules/foo","commit":{"sha":"3333333"}},{"name":"main","protected":true,"commit":{"sha":"def5678"}}]`))
+		case "/repos/zrz616/testpulse/pulls":
+			_, _ = w.Write([]byte(`[{"number":2,"title":"feat: Git-native YAML manual cases","html_url":"https://github.com/zrz616/testpulse/pull/2","user":{"login":"zrz616"},"head":{"ref":"feat/git-manual-cases","sha":"abc1234"}},{"number":3,"title":"chore(deps): bump foo","html_url":"https://github.com/zrz616/testpulse/pull/3","user":{"login":"dependabot"},"head":{"ref":"dependabot/go_modules/foo","sha":"3333333"}}]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockGitHub.Close()
+
+	st := store.NewMemoryStore()
+	cfg := config.Config{GitHubToken: "ghp_mock"}
+	orch := service.NewOrchestrator(cfg, st)
+	orch.SCM.GitHubBaseURL = mockGitHub.URL
+	srv := NewServer(st, orch, nil)
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// 1. /api/v1/scm/status reports connected GitHub identity
+	resp, err := http.Get(ts.URL + "/api/v1/scm/status")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("scm status failed: err=%v resp=%v", err, resp)
+	}
+	var stOut struct {
+		GitHub struct {
+			Connected bool   `json:"connected"`
+			Username  string `json:"username"`
+		} `json:"github"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&stOut)
+	resp.Body.Close()
+	if !stOut.GitHub.Connected || stOut.GitHub.Username != "zrz616" {
+		t.Fatalf("unexpected scm status: %+v", stOut)
+	}
+
+	// 2. /api/v1/scm/repos lists discoverable GitHub repositories
+	repoResp, _ := http.Get(ts.URL + "/api/v1/scm/repos?scm_type=github")
+	var repos []map[string]any
+	_ = json.NewDecoder(repoResp.Body).Decode(&repos)
+	repoResp.Body.Close()
+	if len(repos) != 1 || repos[0]["full_name"] != "zrz616/testpulse" {
+		t.Fatalf("unexpected scm repos: %+v", repos)
+	}
+
+	// 3. /api/v1/projects/{id}/refs returns all branches when no exclusion configured,
+	//    and filters strictly by configured exclude_branches (project / env / .testops.yaml).
+	var proj domain.Project
+	postJSON(t, ts.URL+"/api/v1/projects", map[string]any{
+		"name":             "testpulse",
+		"scm_type":         "github",
+		"repo_url":         "https://github.com/zrz616/testpulse",
+		"default_branch":   "main",
+		"exclude_branches": []string{"gitops-*", "gh-pages", "dependabot/*"},
+	}, http.StatusCreated, &proj)
+
+	refsResp, err := http.Get(ts.URL + "/api/v1/projects/" + proj.ID + "/refs")
+	if err != nil || refsResp.StatusCode != http.StatusOK {
+		t.Fatalf("project refs failed: err=%v resp=%v", err, refsResp)
+	}
+	var refs struct {
+		DefaultBranch string `json:"default_branch"`
+		Branches      []struct {
+			Name string `json:"name"`
+		} `json:"branches"`
+		PullRequests []struct {
+			Number int    `json:"number"`
+			Branch string `json:"branch"`
+		} `json:"pull_requests"`
+	}
+	_ = json.NewDecoder(refsResp.Body).Decode(&refs)
+	refsResp.Body.Close()
+	if len(refs.Branches) != 2 || refs.Branches[0].Name != "main" {
+		t.Fatalf("expected default branch first and configured excludes filtered, got %+v", refs.Branches)
+	}
+	if len(refs.PullRequests) != 1 || refs.PullRequests[0].Number != 2 || refs.PullRequests[0].Branch != "feat/git-manual-cases" {
+		t.Fatalf("unexpected open PRs: %+v", refs.PullRequests)
+	}
+
+	// Clearing exclude_branches returns all 5 branches (nothing hardcoded!)
+	allResp, _ := http.Get(ts.URL + "/api/v1/projects/" + proj.ID + "/refs?include_excluded=true")
+	var allRefs struct {
+		Branches []struct {
+			Name string `json:"name"`
+		} `json:"branches"`
+	}
+	_ = json.NewDecoder(allResp.Body).Decode(&allRefs)
+	allResp.Body.Close()
+	if len(allRefs.Branches) != 5 {
+		t.Fatalf("expected all 5 branches when include_excluded=true, got %d", len(allRefs.Branches))
+	}
+}
+
 func postJSON(t *testing.T, url string, body any, wantStatus int, dst any) {
 	t.Helper()
 	var raw []byte

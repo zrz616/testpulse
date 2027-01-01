@@ -5,8 +5,10 @@ import {
   Clock,
   FolderGit2,
   Gauge,
+  GitBranch,
   KeyRound,
   Plus,
+  RefreshCw,
   Rocket,
   Terminal,
 } from 'lucide-react';
@@ -22,6 +24,8 @@ import type {
   Environment,
   PerfBaseline,
   Project,
+  ProjectRefs,
+  SCMStatusResponse,
   Schedule,
   TestCase,
   TestPlan,
@@ -63,10 +67,17 @@ export default function App() {
   const [selectedPlanId, setSelectedPlanId] = useState<string>(initial.planId);
 
   const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [scmStatus, setSCMStatus] = useState<SCMStatusResponse | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(
     () => localStorage.getItem('testpulse_project_id') || '',
   );
+  const [projectRefs, setProjectRefs] = useState<ProjectRefs | null>(null);
+  const [loadingRefs, setLoadingRefs] = useState(false);
+  const [selectedRef, setSelectedRef] = useState<string>('main');
+  const [selectedPRNumber, setSelectedPRNumber] = useState<number>(0);
+  const [syncingTopRef, setSyncingTopRef] = useState(false);
+
   const [envs, setEnvs] = useState<Environment[]>([]);
   const [cases, setCases] = useState<TestCase[]>([]);
   const [plans, setPlans] = useState<TestPlan[]>([]);
@@ -137,12 +148,40 @@ export default function App() {
   const selectProject = (id: string) => {
     setSelectedProjectId(id);
     setSelectedPlanId('');
+    setProjectRefs(null);
+    setSelectedPRNumber(0);
+    const p = projects.find((x) => x.id === id);
+    setSelectedRef(p?.default_branch || 'main');
     try {
       localStorage.setItem('testpulse_project_id', id);
     } catch {
       // ignore
     }
   };
+
+  const loadRefs = useCallback(async (pid: string, fallbackBranch = 'main') => {
+    if (!pid) {
+      setProjectRefs(null);
+      return;
+    }
+    setLoadingRefs(true);
+    try {
+      const refs = await api.listProjectRefs(pid);
+      setProjectRefs(refs);
+      setSelectedRef((cur) => {
+        if (cur && refs.branches.some((b) => b.name === cur)) return cur;
+        return refs.default_branch || fallbackBranch || 'main';
+      });
+    } catch {
+      setProjectRefs({
+        default_branch: fallbackBranch || 'main',
+        branches: [{ name: fallbackBranch || 'main' }],
+        pull_requests: [],
+      });
+    } finally {
+      setLoadingRefs(false);
+    }
+  }, []);
 
   const loadCore = useCallback(async () => {
     setRefreshing(true);
@@ -196,11 +235,37 @@ export default function App() {
   useEffect(() => {
     setUnauthorizedHandler(() => setApiKeyModalOpen(true));
     loadCore();
+    api
+      .getSCMStatus()
+      .then(setSCMStatus)
+      .catch(() => {});
   }, [loadCore]);
 
   useEffect(() => {
     loadProjectData(selectedProjectId);
-  }, [selectedProjectId, loadProjectData]);
+    const curProj = projects.find((x) => x.id === selectedProjectId);
+    if (selectedProjectId) {
+      loadRefs(selectedProjectId, curProj?.default_branch || 'main');
+    } else {
+      setProjectRefs(null);
+    }
+  }, [selectedProjectId, loadProjectData, loadRefs]);
+
+  const handleSyncCurrentRef = async () => {
+    if (!selectedProjectId) return;
+    setSyncingTopRef(true);
+    try {
+      const res = await api.syncManifest(selectedProjectId, selectedRef);
+      await loadProjectData(selectedProjectId);
+      notify(
+        `已同步分支 ${res.git_ref}：自动化套件 ${res.synced_automated} 条，Git YAML 手工用例 ${res.synced_manual} 条`,
+      );
+    } catch (err) {
+      notify(`同步分支 ${selectedRef} 失败: ${(err as Error).message}`);
+    } finally {
+      setSyncingTopRef(false);
+    }
+  };
 
   // One-click demo seeder so first-time users immediately see a live working workflow (cascading-deletable)
   const handleSeedDemo = async () => {
@@ -357,29 +422,132 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Right Column: Prominent Top Project Bar + Main Content */}
+      {/* Right Column: Prominent Top Project & Branch Bar + Main Content */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-14 bg-surface-900/90 border-b border-slate-800/80 px-6 flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <span className="text-xs text-slate-400 shrink-0">当前项目</span>
-            <select
-              className="bg-surface-800 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white min-w-[180px] max-w-xs"
-              value={selectedProjectId}
-              onChange={(e) => selectProject(e.target.value)}
-            >
-              {projects.length === 0 && <option value="">尚未创建项目</option>}
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.scm_type})
-                </option>
-              ))}
-            </select>
+        <header className="min-h-14 py-2 bg-surface-900/90 border-b border-slate-800/80 px-6 flex items-center justify-between gap-3 flex-wrap shrink-0">
+          <div className="flex items-center gap-2.5 flex-wrap min-w-0">
+            {/* Project Switcher */}
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs text-slate-400 shrink-0">项目</span>
+              <select
+                className="bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-sm text-white min-w-[160px] max-w-[220px]"
+                value={selectedProjectId}
+                onChange={(e) => selectProject(e.target.value)}
+              >
+                {projects.length === 0 && <option value="">尚未导入仓库</option>}
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.scm_type})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Global Branch / PR Switcher */}
+            {selectedProjectId && (
+              <div className="flex items-center gap-1.5">
+                <GitBranch className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <select
+                  className="bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono text-emerald-200 min-w-[160px] max-w-[280px]"
+                  value={selectedPRNumber > 0 ? `pr:${selectedPRNumber}:${selectedRef}` : `br:${selectedRef}`}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val.startsWith('pr:')) {
+                      const [, prNum, ...rest] = val.split(':');
+                      setSelectedPRNumber(Number(prNum) || 0);
+                      setSelectedRef(rest.join(':'));
+                    } else {
+                      setSelectedPRNumber(0);
+                      setSelectedRef(val.slice(3));
+                    }
+                  }}
+                >
+                  {projectRefs && projectRefs.pull_requests.length > 0 && (
+                    <optgroup label="进行中的 PR / MR">
+                      {projectRefs.pull_requests.map((pr) => (
+                        <option key={`pr-${pr.number}`} value={`pr:${pr.number}:${pr.branch}`}>
+                          PR #{pr.number} · {pr.branch} ({pr.title.slice(0, 26)})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <optgroup label="仓库分支">
+                    {(projectRefs?.branches || [{ name: selectedRef || 'main' }]).map((b) => (
+                      <option key={`br-${b.name}`} value={`br:${b.name}`}>
+                        {b.name}
+                        {b.name === projectRefs?.default_branch ? ' (默认)' : ''}
+                      </option>
+                    ))}
+                  </optgroup>
+                </select>
+                <button
+                  onClick={() =>
+                    loadRefs(
+                      selectedProjectId,
+                      projects.find((p) => p.id === selectedProjectId)?.default_branch || 'main',
+                    )
+                  }
+                  className="p-1.5 rounded-lg bg-surface-800 border border-slate-700 text-slate-400 hover:text-white"
+                  title="刷新远程分支与 PR 列表"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingRefs ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
+            )}
+
             <ActionButton variant="ghost" size="xs" onClick={openCreateProjectFlow}>
-              <Plus className="w-3.5 h-3.5" /> 新建项目
+              <Plus className="w-3.5 h-3.5" /> 导入仓库
             </ActionButton>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {selectedProjectId && (
+              <ActionButton
+                variant="primary"
+                size="xs"
+                loading={syncingTopRef}
+                onClick={handleSyncCurrentRef}
+                title={`同步 ${selectedRef} 分支的 .testops.yaml 和 tests/manual/*.yaml`}
+              >
+                <RefreshCw className="w-3 h-3" /> 同步当前分支
+              </ActionButton>
+            )}
+
+            {/* Cluster SCM Connection Badges */}
+            {scmStatus && (
+              <button
+                onClick={openCreateProjectFlow}
+                className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-surface-800/90 border border-slate-700/80 text-[11px] text-slate-300 hover:border-slate-500 transition"
+                title="点击从已连接的 GitHub / GitLab 仓库快速导入项目"
+              >
+                <span className="inline-flex items-center gap-1">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      scmStatus.github.connected
+                        ? 'bg-emerald-400'
+                        : scmStatus.github.configured
+                          ? 'bg-amber-400'
+                          : 'bg-slate-500'
+                    }`}
+                  />
+                  GitHub{scmStatus.github.username ? ` @${scmStatus.github.username}` : ''}
+                </span>
+                {scmStatus.gitlab.configured && (
+                  <>
+                    <span className="text-slate-600">|</span>
+                    <span className="inline-flex items-center gap-1">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          scmStatus.gitlab.connected ? 'bg-emerald-400' : 'bg-amber-400'
+                        }`}
+                      />
+                      GitLab{scmStatus.gitlab.username ? ` @${scmStatus.gitlab.username}` : ''}
+                    </span>
+                  </>
+                )}
+              </button>
+            )}
+
             {projects.length === 0 && (
               <ActionButton
                 variant="primary"
@@ -429,6 +597,9 @@ export default function App() {
             <ProjectsPage
               projects={projects}
               selectedProjectId={selectedProjectId}
+              selectedRef={selectedRef}
+              projectRefs={projectRefs}
+              scmStatus={scmStatus}
               envs={envs}
               automatedSuites={automatedSuites}
               openCreateSignal={openCreateProjectNonce}
@@ -437,6 +608,7 @@ export default function App() {
               onSeedDemo={handleSeedDemo}
               onReloadAll={loadCore}
               onReloadProject={loadProjectData}
+              onRefreshRefs={(pid, branch) => loadRefs(pid, branch)}
               onRunTriggered={async (runId) => {
                 await loadCore();
                 openRun(runId);
@@ -467,10 +639,17 @@ export default function App() {
           {tab === 'cases' && (
             <CasesPlansPage
               selectedProjectId={selectedProjectId}
+              selectedRef={selectedRef}
+              selectedPRNumber={selectedPRNumber}
+              projectRefs={projectRefs}
               cases={cases}
               plans={plans}
               selectedPlanId={selectedPlanId}
               seedingDemo={seedingDemo}
+              onSelectRef={(ref, prNum) => {
+                setSelectedRef(ref);
+                setSelectedPRNumber(prNum ?? 0);
+              }}
               onSelectPlan={setSelectedPlanId}
               onReloadProject={loadProjectData}
               onCreateProject={openCreateProjectFlow}

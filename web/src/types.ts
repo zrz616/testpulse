@@ -10,6 +10,7 @@ export interface Project {
   repo_url: string;
   scm_base_url?: string;
   default_branch: string;
+  exclude_branches?: string[];
   scm_credential_ref?: string;
   feishu_webhook_url?: string;
   created_at: string;
@@ -59,7 +60,9 @@ export interface PlanItem {
   case_title?: string;
   module_path?: string;
   kind?: string;
+  source_path?: string;
   priority?: string;
+  steps?: ManualStep[];
   manual_status: ManualStatus;
   assignee: string;
   notes: string;
@@ -213,4 +216,49 @@ export interface PerfBaseline {
   git_tag: string;
   metrics: PerfMetrics;
   created_at: string;
+}
+
+export interface SCMProviderStatus {
+  configured: boolean;
+  connected: boolean;
+  username?: string;
+  base_url?: string;
+  error?: string;
+}
+
+export interface SCMStatusResponse {
+  github: SCMProviderStatus;
+  gitlab: SCMProviderStatus;
+}
+
+export interface SCMRepoSummary {
+  scm_type: SCMType;
+  name: string;
+  full_name: string;
+  description?: string;
+  repo_url: string;
+  scm_base_url?: string;
+  default_branch: string;
+  private: boolean;
+}
+
+export interface BranchInfo {
+  name: string;
+  commit_sha?: string;
+  protected?: boolean;
+}
+
+export interface PullRequestInfo {
+  number: number;
+  title: string;
+  branch: string;
+  commit_sha?: string;
+  url?: string;
+  author?: string;
+}
+
+export interface ProjectRefs {
+  default_branch: string;
+  branches: BranchInfo[];
+  pull_requests: PullRequestInfo[];
 }

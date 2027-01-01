@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -37,6 +38,131 @@ func NewGitLabProvider(baseURL, projectPath, token string) *GitLabProvider {
 }
 
 func (g *GitLabProvider) Type() domain.SCMType { return domain.SCMGitLab }
+
+func (g *GitLabProvider) ListBranches(ctx context.Context) ([]BranchInfo, error) {
+	endpoint := fmt.Sprintf("%s/api/v4/projects/%s/repository/branches?per_page=100", g.baseURL, g.encodedProject())
+	var raw []struct {
+		Name      string `json:"name"`
+		Protected bool   `json:"protected"`
+		Commit    struct {
+			ID string `json:"id"`
+		} `json:"commit"`
+	}
+	if err := g.doJSON(ctx, http.MethodGet, endpoint, nil, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]BranchInfo, 0, len(raw))
+	for _, b := range raw {
+		out = append(out, BranchInfo{
+			Name:      b.Name,
+			CommitSHA: b.Commit.ID,
+			Protected: b.Protected,
+		})
+	}
+	return out, nil
+}
+
+func (g *GitLabProvider) ListOpenPRs(ctx context.Context) ([]PullRequestInfo, error) {
+	endpoint := fmt.Sprintf("%s/api/v4/projects/%s/merge_requests?state=opened&per_page=50", g.baseURL, g.encodedProject())
+	var raw []struct {
+		IID          int    `json:"iid"`
+		Title        string `json:"title"`
+		SourceBranch string `json:"source_branch"`
+		SHA          string `json:"sha"`
+		WebURL       string `json:"web_url"`
+		Author       struct {
+			Username string `json:"username"`
+		} `json:"author"`
+	}
+	if err := g.doJSON(ctx, http.MethodGet, endpoint, nil, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]PullRequestInfo, 0, len(raw))
+	for _, mr := range raw {
+		out = append(out, PullRequestInfo{
+			Number:    mr.IID,
+			Title:     mr.Title,
+			Branch:    mr.SourceBranch,
+			CommitSHA: mr.SHA,
+			URL:       g.normalizeWebURL(mr.WebURL),
+			Author:    mr.Author.Username,
+		})
+	}
+	return out, nil
+}
+
+func (f Factory) CheckGitLabStatus(ctx context.Context, overrideBase string) ProviderStatus {
+	base := strings.TrimRight(strings.TrimSpace(overrideBase), "/")
+	if base == "" {
+		base = strings.TrimRight(strings.TrimSpace(f.GitLabBaseURL), "/")
+	}
+	st := ProviderStatus{
+		Configured: strings.TrimSpace(f.GitLabToken) != "" && base != "",
+		BaseURL:    base,
+	}
+	if !st.Configured {
+		return st
+	}
+	p := NewGitLabProvider(base, "", f.GitLabToken)
+	var user struct {
+		Username string `json:"username"`
+	}
+	if err := p.doJSON(ctx, http.MethodGet, p.baseURL+"/api/v4/user", nil, &user); err != nil {
+		st.Error = err.Error()
+		return st
+	}
+	st.Connected = true
+	st.Username = user.Username
+	return st
+}
+
+func (f Factory) ListGitLabRepos(ctx context.Context, overrideBase, query string) ([]RepoSummary, error) {
+	base := strings.TrimRight(strings.TrimSpace(overrideBase), "/")
+	if base == "" {
+		base = strings.TrimRight(strings.TrimSpace(f.GitLabBaseURL), "/")
+	}
+	if base == "" {
+		return []RepoSummary{}, nil
+	}
+	p := NewGitLabProvider(base, "", f.GitLabToken)
+	endpoint := p.baseURL + "/api/v4/projects?membership=true&simple=true&order_by=last_activity_at&per_page=100"
+	if q := strings.TrimSpace(query); q != "" {
+		endpoint += "&search=" + url.QueryEscape(q)
+	}
+	var raw []struct {
+		Path              string `json:"path"`
+		PathWithNamespace string `json:"path_with_namespace"`
+		Description       string `json:"description"`
+		WebURL            string `json:"web_url"`
+		DefaultBranch     string `json:"default_branch"`
+		Visibility        string `json:"visibility"`
+	}
+	if err := p.doJSON(ctx, http.MethodGet, endpoint, nil, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]RepoSummary, 0, len(raw))
+	for _, r := range raw {
+		defBr := r.DefaultBranch
+		if defBr == "" {
+			defBr = "main"
+		}
+		repoURL := p.normalizeWebURL(r.WebURL)
+		if repoURL == "" {
+			repoURL = p.baseURL + "/" + r.PathWithNamespace
+		}
+		out = append(out, RepoSummary{
+			SCMType:       domain.SCMGitLab,
+			Name:          r.Path,
+			FullName:      r.PathWithNamespace,
+			Description:   r.Description,
+			RepoURL:       repoURL,
+			SCMBaseURL:    p.baseURL,
+			DefaultBranch: defBr,
+			Private:       r.Visibility != "public",
+		})
+	}
+	return out, nil
+}
 
 func (g *GitLabProvider) encodedProject() string {
 	return url.PathEscape(g.projectPath)
@@ -179,6 +305,27 @@ func (l *LocalProvider) Type() domain.SCMType { return domain.SCMLocal }
 
 func (l *LocalProvider) FetchFile(_ context.Context, _, path string) ([]byte, error) {
 	return os.ReadFile(filepath.Join(l.rootDir, filepath.Clean(path)))
+}
+
+func (l *LocalProvider) ListBranches(ctx context.Context) ([]BranchInfo, error) {
+	out, err := exec.CommandContext(ctx, "git", "-C", l.rootDir, "for-each-ref", "--format=%(refname:short)", "refs/heads").Output()
+	if err != nil {
+		return []BranchInfo{{Name: "main"}}, nil
+	}
+	var branches []BranchInfo
+	for _, line := range strings.Split(string(out), "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			branches = append(branches, BranchInfo{Name: name})
+		}
+	}
+	if len(branches) == 0 {
+		branches = append(branches, BranchInfo{Name: "main"})
+	}
+	return branches, nil
+}
+
+func (l *LocalProvider) ListOpenPRs(context.Context) ([]PullRequestInfo, error) {
+	return []PullRequestInfo{}, nil
 }
 
 func (l *LocalProvider) UpdateCommitStatus(context.Context, CommitStatusInput) error { return nil }

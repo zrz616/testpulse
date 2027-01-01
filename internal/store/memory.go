@@ -57,6 +57,9 @@ func (s *MemoryStore) CreateProject(_ context.Context, p domain.Project) (domain
 	if p.DefaultBranch == "" {
 		p.DefaultBranch = "main"
 	}
+	if p.ExcludeBranches == nil {
+		p.ExcludeBranches = []string{}
+	}
 	p.CreatedAt = now
 	p.UpdatedAt = now
 	s.projects[p.ID] = p
@@ -92,6 +95,9 @@ func (s *MemoryStore) UpdateProject(_ context.Context, p domain.Project) (domain
 		return domain.Project{}, ErrNotFound
 	}
 	p.CreatedAt = cur.CreatedAt
+	if p.ExcludeBranches == nil {
+		p.ExcludeBranches = []string{}
+	}
 	p.UpdatedAt = time.Now().UTC()
 	s.projects[p.ID] = p
 	return p, nil
@@ -226,6 +232,40 @@ func (s *MemoryStore) UpsertAutomatedCase(_ context.Context, tc domain.TestCase)
 	return tc, nil
 }
 
+func (s *MemoryStore) UpsertGitManualCase(_ context.Context, tc domain.TestCase) (domain.TestCase, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	if tc.ModulePath == "" {
+		tc.ModulePath = "general"
+	}
+	if tc.Priority == "" {
+		tc.Priority = "P1"
+	}
+	if tc.Tags == nil {
+		tc.Tags = []string{}
+	}
+	tc.Kind = "manual"
+	if tc.SourcePath != "" {
+		for id, existing := range s.testCases {
+			if existing.ProjectID == tc.ProjectID && existing.Kind == "manual" && existing.SourcePath == tc.SourcePath {
+				tc.ID = id
+				tc.CreatedAt = existing.CreatedAt
+				tc.UpdatedAt = now
+				s.testCases[id] = tc
+				return tc, nil
+			}
+		}
+	}
+	if tc.ID == "" {
+		tc.ID = uuid.NewString()
+	}
+	tc.CreatedAt = now
+	tc.UpdatedAt = now
+	s.testCases[tc.ID] = tc
+	return tc, nil
+}
+
 func (s *MemoryStore) ListTestCases(_ context.Context, projectID string) ([]domain.TestCase, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -267,7 +307,19 @@ func (s *MemoryStore) DeleteTestCase(_ context.Context, id string) error {
 	return nil
 }
 
-func (s *MemoryStore) CreateTestPlan(_ context.Context, plan domain.TestPlan, caseIDs []string) (domain.TestPlan, error) {
+func (s *MemoryStore) CreateTestPlan(ctx context.Context, plan domain.TestPlan, caseIDs []string) (domain.TestPlan, error) {
+	s.mu.RLock()
+	cases := make([]domain.TestCase, 0, len(caseIDs))
+	for _, cid := range caseIDs {
+		if tc, ok := s.testCases[cid]; ok {
+			cases = append(cases, tc)
+		}
+	}
+	s.mu.RUnlock()
+	return s.CreateTestPlanWithSnapshots(ctx, plan, cases)
+}
+
+func (s *MemoryStore) CreateTestPlanWithSnapshots(_ context.Context, plan domain.TestPlan, cases []domain.TestCase) (domain.TestPlan, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
@@ -284,14 +336,27 @@ func (s *MemoryStore) CreateTestPlan(_ context.Context, plan domain.TestPlan, ca
 	plan.UpdatedAt = now
 	s.testPlans[plan.ID] = plan
 
-	for _, cid := range caseIDs {
-		if _, ok := s.testCases[cid]; !ok {
+	seen := make(map[string]struct{}, len(cases))
+	for _, tc := range cases {
+		if tc.ID == "" {
 			continue
 		}
+		if _, dup := seen[tc.ID]; dup {
+			continue
+		}
+		seen[tc.ID] = struct{}{}
+		stepsCopy := make([]domain.ManualStep, len(tc.Steps))
+		copy(stepsCopy, tc.Steps)
 		item := domain.PlanItem{
 			ID:           uuid.NewString(),
 			PlanID:       plan.ID,
-			CaseID:       cid,
+			CaseID:       tc.ID,
+			CaseTitle:    tc.Title,
+			ModulePath:   tc.ModulePath,
+			Kind:         tc.Kind,
+			SourcePath:   tc.SourcePath,
+			Priority:     tc.Priority,
+			Steps:        stepsCopy,
 			ManualStatus: domain.ManualPending,
 			UpdatedAt:    now,
 		}
@@ -344,11 +409,15 @@ func (s *MemoryStore) ListPlanItems(_ context.Context, planID string) ([]domain.
 		if item.PlanID != planID {
 			continue
 		}
-		if tc, ok := s.testCases[item.CaseID]; ok {
-			item.CaseTitle = tc.Title
-			item.ModulePath = tc.ModulePath
-			item.Kind = tc.Kind
-			item.Priority = tc.Priority
+		if item.CaseTitle == "" {
+			if tc, ok := s.testCases[item.CaseID]; ok {
+				item.CaseTitle = tc.Title
+				item.ModulePath = tc.ModulePath
+				item.Kind = tc.Kind
+				item.SourcePath = tc.SourcePath
+				item.Priority = tc.Priority
+				item.Steps = tc.Steps
+			}
 		}
 		for _, d := range s.defects {
 			if d.PlanItemID == item.ID {
@@ -368,11 +437,15 @@ func (s *MemoryStore) GetPlanItem(_ context.Context, itemID string) (domain.Plan
 	if !ok {
 		return domain.PlanItem{}, ErrNotFound
 	}
-	if tc, ok := s.testCases[item.CaseID]; ok {
-		item.CaseTitle = tc.Title
-		item.ModulePath = tc.ModulePath
-		item.Kind = tc.Kind
-		item.Priority = tc.Priority
+	if item.CaseTitle == "" {
+		if tc, ok := s.testCases[item.CaseID]; ok {
+			item.CaseTitle = tc.Title
+			item.ModulePath = tc.ModulePath
+			item.Kind = tc.Kind
+			item.SourcePath = tc.SourcePath
+			item.Priority = tc.Priority
+			item.Steps = tc.Steps
+		}
 	}
 	for _, d := range s.defects {
 		if d.PlanItemID == item.ID {
@@ -394,11 +467,15 @@ func (s *MemoryStore) UpdatePlanItem(_ context.Context, itemID string, status do
 	item.Notes = notes
 	item.UpdatedAt = time.Now().UTC()
 	s.planItems[itemID] = item
-	if tc, ok := s.testCases[item.CaseID]; ok {
-		item.CaseTitle = tc.Title
-		item.ModulePath = tc.ModulePath
-		item.Kind = tc.Kind
-		item.Priority = tc.Priority
+	if item.CaseTitle == "" {
+		if tc, ok := s.testCases[item.CaseID]; ok {
+			item.CaseTitle = tc.Title
+			item.ModulePath = tc.ModulePath
+			item.Kind = tc.Kind
+			item.SourcePath = tc.SourcePath
+			item.Priority = tc.Priority
+			item.Steps = tc.Steps
+		}
 	}
 	for _, d := range s.defects {
 		if d.PlanItemID == item.ID {

@@ -6,8 +6,11 @@ import type {
   PerfBaseline,
   PlanItem,
   Project,
+  ProjectRefs,
   PublishPlanResponse,
   RunResult,
+  SCMRepoSummary,
+  SCMStatusResponse,
   Schedule,
   TestCase,
   TestPlan,
@@ -81,6 +84,14 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getDashboard: () => request<DashboardStats>('/api/v1/dashboard'),
 
+  getSCMStatus: () => request<SCMStatusResponse>('/api/v1/scm/status'),
+  listSCMRepos: (scmType: 'github' | 'gitlab', q = '', baseUrl = '') => {
+    const params = new URLSearchParams({ scm_type: scmType });
+    if (q.trim()) params.set('q', q.trim());
+    if (baseUrl.trim()) params.set('base_url', baseUrl.trim());
+    return request<SCMRepoSummary[]>(`/api/v1/scm/repos?${params.toString()}`);
+  },
+
   listProjects: () => request<Project[]>('/api/v1/projects'),
   createProject: (body: Partial<Project>) =>
     request<Project>('/api/v1/projects', { method: 'POST', body: JSON.stringify(body) }),
@@ -88,8 +99,16 @@ export const api = {
     request<Project>(`/api/v1/projects/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
   deleteProject: (id: string) =>
     request<void>(`/api/v1/projects/${id}`, { method: 'DELETE' }),
+  listProjectRefs: (projectId: string) =>
+    request<ProjectRefs>(`/api/v1/projects/${projectId}/refs`),
   syncManifest: (projectId: string, ref = '') =>
-    request<{ manifest: unknown; synced_cases: number }>(
+    request<{
+      manifest?: unknown;
+      git_ref: string;
+      synced_automated: number;
+      synced_manual: number;
+      synced_cases: number;
+    }>(
       `/api/v1/projects/${projectId}/sync${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`,
       { method: 'POST' },
     ),
@@ -134,6 +153,7 @@ export const api = {
       git_ref: string;
       pr_number?: number;
       case_ids: string[];
+      sync_from_git?: boolean;
     },
   ) =>
     request<TestPlan>(`/api/v1/projects/${projectId}/plans`, {

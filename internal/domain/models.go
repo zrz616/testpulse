@@ -55,6 +55,7 @@ type Project struct {
 	RepoURL          string    `json:"repo_url"`
 	SCMBaseURL       string    `json:"scm_base_url,omitempty"`
 	DefaultBranch    string    `json:"default_branch"`
+	ExcludeBranches  []string  `json:"exclude_branches,omitempty"`
 	SCMCredentialRef string    `json:"scm_credential_ref,omitempty"`
 	FeishuWebhookURL string    `json:"feishu_webhook_url,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
@@ -73,8 +74,8 @@ type Environment struct {
 }
 
 type ManualStep struct {
-	Action   string `json:"action"`
-	Expected string `json:"expected"`
+	Action   string `json:"action" yaml:"action"`
+	Expected string `json:"expected" yaml:"expected"`
 }
 
 type TestCase struct {
@@ -111,7 +112,9 @@ type PlanItem struct {
 	CaseTitle    string       `json:"case_title,omitempty"`
 	ModulePath   string       `json:"module_path,omitempty"`
 	Kind         string       `json:"kind,omitempty"`
+	SourcePath   string       `json:"source_path,omitempty"`
 	Priority     string       `json:"priority,omitempty"`
+	Steps        []ManualStep `json:"steps,omitempty"`
 	ManualStatus ManualStatus `json:"manual_status"`
 	Assignee     string       `json:"assignee"`
 	Notes        string       `json:"notes"`

@@ -16,8 +16,10 @@ type Config struct {
 	WebhookSecret    string
 	GitHubToken      string
 	GitLabToken      string
+	GitLabBaseURL    string
 	FeishuWebhookURL string
 	NoProxyHosts     []string
+	ExcludeBranches  []string
 }
 
 // Load reads configuration from environment variables with sensible local defaults.
@@ -27,6 +29,13 @@ func Load() Config {
 	for _, host := range strings.Split(noProxyRaw, ",") {
 		if h := strings.TrimSpace(host); h != "" {
 			noProxy = append(noProxy, h)
+		}
+	}
+
+	var excludeBranches []string
+	for _, pat := range strings.Split(os.Getenv("TESTPULSE_EXCLUDE_BRANCHES"), ",") {
+		if p := strings.TrimSpace(pat); p != "" {
+			excludeBranches = append(excludeBranches, p)
 		}
 	}
 
@@ -40,8 +49,10 @@ func Load() Config {
 		WebhookSecret:    strings.TrimSpace(os.Getenv("TESTPULSE_WEBHOOK_SECRET")),
 		GitHubToken:      os.Getenv("GITHUB_TOKEN"),
 		GitLabToken:      os.Getenv("GITLAB_TOKEN"),
+		GitLabBaseURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("GITLAB_BASE_URL")), "/"),
 		FeishuWebhookURL: os.Getenv("FEISHU_WEBHOOK_URL"),
 		NoProxyHosts:     noProxy,
+		ExcludeBranches:  excludeBranches,
 	}
 }
 

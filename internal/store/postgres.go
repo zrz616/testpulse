@@ -64,27 +64,32 @@ func (s *PostgresStore) CreateProject(ctx context.Context, p domain.Project) (do
 	if p.DefaultBranch == "" {
 		p.DefaultBranch = "main"
 	}
+	exclJSON, _ := json.Marshal(nonNilSlice(p.ExcludeBranches))
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO projects (id, name, description, scm_type, repo_url, scm_base_url, default_branch, scm_credential_ref, feishu_webhook_url)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		INSERT INTO projects (id, name, description, scm_type, repo_url, scm_base_url, default_branch, exclude_branches, scm_credential_ref, feishu_webhook_url)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 		RETURNING created_at, updated_at
-	`, p.ID, p.Name, p.Description, p.SCMType, p.RepoURL, p.SCMBaseURL, p.DefaultBranch, p.SCMCredentialRef, p.FeishuWebhookURL).
+	`, p.ID, p.Name, p.Description, p.SCMType, p.RepoURL, p.SCMBaseURL, p.DefaultBranch, exclJSON, p.SCMCredentialRef, p.FeishuWebhookURL).
 		Scan(&p.CreatedAt, &p.UpdatedAt)
 	return p, mapPGError(err)
 }
 
 func (s *PostgresStore) GetProject(ctx context.Context, id string) (domain.Project, error) {
 	var p domain.Project
+	var exclRaw []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, name, description, scm_type, repo_url, scm_base_url, default_branch, scm_credential_ref, feishu_webhook_url, created_at, updated_at
+		SELECT id, name, description, scm_type, repo_url, scm_base_url, default_branch, exclude_branches, scm_credential_ref, feishu_webhook_url, created_at, updated_at
 		FROM projects WHERE id = $1
-	`, id).Scan(&p.ID, &p.Name, &p.Description, &p.SCMType, &p.RepoURL, &p.SCMBaseURL, &p.DefaultBranch, &p.SCMCredentialRef, &p.FeishuWebhookURL, &p.CreatedAt, &p.UpdatedAt)
+	`, id).Scan(&p.ID, &p.Name, &p.Description, &p.SCMType, &p.RepoURL, &p.SCMBaseURL, &p.DefaultBranch, &exclRaw, &p.SCMCredentialRef, &p.FeishuWebhookURL, &p.CreatedAt, &p.UpdatedAt)
+	if err == nil {
+		_ = json.Unmarshal(exclRaw, &p.ExcludeBranches)
+	}
 	return p, mapPGError(err)
 }
 
 func (s *PostgresStore) ListProjects(ctx context.Context) ([]domain.Project, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, name, description, scm_type, repo_url, scm_base_url, default_branch, scm_credential_ref, feishu_webhook_url, created_at, updated_at
+		SELECT id, name, description, scm_type, repo_url, scm_base_url, default_branch, exclude_branches, scm_credential_ref, feishu_webhook_url, created_at, updated_at
 		FROM projects ORDER BY created_at DESC
 	`)
 	if err != nil {
@@ -94,21 +99,24 @@ func (s *PostgresStore) ListProjects(ctx context.Context) ([]domain.Project, err
 	out := make([]domain.Project, 0)
 	for rows.Next() {
 		var p domain.Project
-		if err := rows.Scan(&p.ID, &p.Name, &p.Description, &p.SCMType, &p.RepoURL, &p.SCMBaseURL, &p.DefaultBranch, &p.SCMCredentialRef, &p.FeishuWebhookURL, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		var exclRaw []byte
+		if err := rows.Scan(&p.ID, &p.Name, &p.Description, &p.SCMType, &p.RepoURL, &p.SCMBaseURL, &p.DefaultBranch, &exclRaw, &p.SCMCredentialRef, &p.FeishuWebhookURL, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
+		_ = json.Unmarshal(exclRaw, &p.ExcludeBranches)
 		out = append(out, p)
 	}
 	return out, rows.Err()
 }
 
 func (s *PostgresStore) UpdateProject(ctx context.Context, p domain.Project) (domain.Project, error) {
+	exclJSON, _ := json.Marshal(nonNilSlice(p.ExcludeBranches))
 	err := s.pool.QueryRow(ctx, `
 		UPDATE projects
-		SET name=$2, description=$3, scm_type=$4, repo_url=$5, scm_base_url=$6, default_branch=$7, scm_credential_ref=$8, feishu_webhook_url=$9, updated_at=NOW()
+		SET name=$2, description=$3, scm_type=$4, repo_url=$5, scm_base_url=$6, default_branch=$7, exclude_branches=$8, scm_credential_ref=$9, feishu_webhook_url=$10, updated_at=NOW()
 		WHERE id=$1
 		RETURNING created_at, updated_at
-	`, p.ID, p.Name, p.Description, p.SCMType, p.RepoURL, p.SCMBaseURL, p.DefaultBranch, p.SCMCredentialRef, p.FeishuWebhookURL).
+	`, p.ID, p.Name, p.Description, p.SCMType, p.RepoURL, p.SCMBaseURL, p.DefaultBranch, exclJSON, p.SCMCredentialRef, p.FeishuWebhookURL).
 		Scan(&p.CreatedAt, &p.UpdatedAt)
 	return p, mapPGError(err)
 }
@@ -239,6 +247,23 @@ func (s *PostgresStore) UpsertAutomatedCase(ctx context.Context, tc domain.TestC
 	return s.CreateTestCase(ctx, tc)
 }
 
+func (s *PostgresStore) UpsertGitManualCase(ctx context.Context, tc domain.TestCase) (domain.TestCase, error) {
+	tc.Kind = "manual"
+	if tc.SourcePath != "" {
+		var existingID string
+		err := s.pool.QueryRow(ctx, `
+			SELECT id FROM test_cases
+			WHERE project_id=$1 AND kind='manual' AND source_path=$2
+			LIMIT 1
+		`, tc.ProjectID, tc.SourcePath).Scan(&existingID)
+		if err == nil {
+			tc.ID = existingID
+			return s.UpdateTestCase(ctx, tc)
+		}
+	}
+	return s.CreateTestCase(ctx, tc)
+}
+
 func (s *PostgresStore) ListTestCases(ctx context.Context, projectID string) ([]domain.TestCase, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, project_id, module_path, title, kind, source_path, suite_id, priority, tags, steps, created_at, updated_at
@@ -288,7 +313,34 @@ func (s *PostgresStore) DeleteTestCase(ctx context.Context, id string) error {
 	return nil
 }
 
+type planCaseSnapshot struct {
+	Title      string              `json:"title,omitempty"`
+	ModulePath string              `json:"module_path,omitempty"`
+	Kind       string              `json:"kind,omitempty"`
+	SourcePath string              `json:"source_path,omitempty"`
+	Priority   string              `json:"priority,omitempty"`
+	Steps      []domain.ManualStep `json:"steps,omitempty"`
+}
+
 func (s *PostgresStore) CreateTestPlan(ctx context.Context, plan domain.TestPlan, caseIDs []string) (domain.TestPlan, error) {
+	allCases, err := s.ListTestCases(ctx, plan.ProjectID)
+	if err != nil {
+		return plan, err
+	}
+	byID := make(map[string]domain.TestCase, len(allCases))
+	for _, tc := range allCases {
+		byID[tc.ID] = tc
+	}
+	selected := make([]domain.TestCase, 0, len(caseIDs))
+	for _, cid := range caseIDs {
+		if tc, ok := byID[cid]; ok {
+			selected = append(selected, tc)
+		}
+	}
+	return s.CreateTestPlanWithSnapshots(ctx, plan, selected)
+}
+
+func (s *PostgresStore) CreateTestPlanWithSnapshots(ctx context.Context, plan domain.TestPlan, cases []domain.TestCase) (domain.TestPlan, error) {
 	if plan.ID == "" {
 		plan.ID = uuid.NewString()
 	}
@@ -313,12 +365,23 @@ func (s *PostgresStore) CreateTestPlan(ctx context.Context, plan domain.TestPlan
 		return plan, mapPGError(err)
 	}
 
-	for _, cid := range caseIDs {
+	for _, tc := range cases {
+		if tc.ID == "" {
+			continue
+		}
+		snapJSON, _ := json.Marshal(planCaseSnapshot{
+			Title:      tc.Title,
+			ModulePath: tc.ModulePath,
+			Kind:       tc.Kind,
+			SourcePath: tc.SourcePath,
+			Priority:   tc.Priority,
+			Steps:      tc.Steps,
+		})
 		_, err = tx.Exec(ctx, `
-			INSERT INTO plan_items (id, plan_id, case_id, manual_status)
-			VALUES ($1,$2,$3,'pending')
+			INSERT INTO plan_items (id, plan_id, case_id, case_snapshot, manual_status)
+			VALUES ($1,$2,$3,$4,'pending')
 			ON CONFLICT (plan_id, case_id) DO NOTHING
-		`, uuid.NewString(), plan.ID, cid)
+		`, uuid.NewString(), plan.ID, tc.ID, snapJSON)
 		if err != nil {
 			return plan, mapPGError(err)
 		}
@@ -370,9 +433,25 @@ func (s *PostgresStore) UpdateTestPlanStatus(ctx context.Context, id string, sta
 	return p, mapPGError(err)
 }
 
+func applyPlanSnapshot(item *domain.PlanItem, snapRaw, tcStepsRaw []byte) {
+	var snap planCaseSnapshot
+	if len(snapRaw) > 0 && json.Unmarshal(snapRaw, &snap) == nil && snap.Title != "" {
+		item.CaseTitle = snap.Title
+		item.ModulePath = snap.ModulePath
+		item.Kind = snap.Kind
+		item.SourcePath = snap.SourcePath
+		item.Priority = snap.Priority
+		item.Steps = snap.Steps
+		return
+	}
+	if len(tcStepsRaw) > 0 {
+		_ = json.Unmarshal(tcStepsRaw, &item.Steps)
+	}
+}
+
 func (s *PostgresStore) ListPlanItems(ctx context.Context, planID string) ([]domain.PlanItem, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT pi.id, pi.plan_id, pi.case_id, tc.title, tc.module_path, tc.kind, tc.priority, pi.manual_status, pi.assignee, pi.notes, pi.updated_at
+		SELECT pi.id, pi.plan_id, pi.case_id, tc.title, tc.module_path, tc.kind, tc.source_path, tc.priority, tc.steps, pi.case_snapshot, pi.manual_status, pi.assignee, pi.notes, pi.updated_at
 		FROM plan_items pi
 		JOIN test_cases tc ON tc.id = pi.case_id
 		WHERE pi.plan_id = $1
@@ -385,9 +464,11 @@ func (s *PostgresStore) ListPlanItems(ctx context.Context, planID string) ([]dom
 	out := make([]domain.PlanItem, 0)
 	for rows.Next() {
 		var item domain.PlanItem
-		if err := rows.Scan(&item.ID, &item.PlanID, &item.CaseID, &item.CaseTitle, &item.ModulePath, &item.Kind, &item.Priority, &item.ManualStatus, &item.Assignee, &item.Notes, &item.UpdatedAt); err != nil {
+		var tcStepsRaw, snapRaw []byte
+		if err := rows.Scan(&item.ID, &item.PlanID, &item.CaseID, &item.CaseTitle, &item.ModulePath, &item.Kind, &item.SourcePath, &item.Priority, &tcStepsRaw, &snapRaw, &item.ManualStatus, &item.Assignee, &item.Notes, &item.UpdatedAt); err != nil {
 			return nil, err
 		}
+		applyPlanSnapshot(&item, snapRaw, tcStepsRaw)
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -401,15 +482,17 @@ func (s *PostgresStore) ListPlanItems(ctx context.Context, planID string) ([]dom
 
 func (s *PostgresStore) GetPlanItem(ctx context.Context, itemID string) (domain.PlanItem, error) {
 	var item domain.PlanItem
+	var tcStepsRaw, snapRaw []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT pi.id, pi.plan_id, pi.case_id, tc.title, tc.module_path, tc.kind, tc.priority, pi.manual_status, pi.assignee, pi.notes, pi.updated_at
+		SELECT pi.id, pi.plan_id, pi.case_id, tc.title, tc.module_path, tc.kind, tc.source_path, tc.priority, tc.steps, pi.case_snapshot, pi.manual_status, pi.assignee, pi.notes, pi.updated_at
 		FROM plan_items pi
 		JOIN test_cases tc ON tc.id = pi.case_id
 		WHERE pi.id = $1
-	`, itemID).Scan(&item.ID, &item.PlanID, &item.CaseID, &item.CaseTitle, &item.ModulePath, &item.Kind, &item.Priority, &item.ManualStatus, &item.Assignee, &item.Notes, &item.UpdatedAt)
+	`, itemID).Scan(&item.ID, &item.PlanID, &item.CaseID, &item.CaseTitle, &item.ModulePath, &item.Kind, &item.SourcePath, &item.Priority, &tcStepsRaw, &snapRaw, &item.ManualStatus, &item.Assignee, &item.Notes, &item.UpdatedAt)
 	if err != nil {
 		return item, mapPGError(err)
 	}
+	applyPlanSnapshot(&item, snapRaw, tcStepsRaw)
 	item.Defects, _ = s.listDefectLinksByPlanItem(ctx, item.ID)
 	return item, nil
 }

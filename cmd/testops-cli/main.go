@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -58,6 +59,22 @@ func cmdValidate(args []string) {
 	fmt.Printf("✅ %s is valid (%d suite(s)):\n", path, len(m.Suites))
 	for _, s := range m.Suites {
 		fmt.Printf("  - %-16s type=%-5s tags=%v\n", s.ID, s.Type, s.Tags)
+	}
+
+	repoDir := filepath.Dir(path)
+	manualPath := m.ManualPath
+	if strings.TrimSpace(manualPath) == "" {
+		manualPath = "tests/manual"
+	}
+	manualCases, err := domain.LoadManualCasesFromDir(repoDir, manualPath)
+	if err != nil {
+		fatal("invalid manual YAML cases in %s: %v", manualPath, err)
+	}
+	if len(manualCases) > 0 {
+		fmt.Printf("✅ %s is valid (%d manual case(s)):\n", manualPath, len(manualCases))
+		for _, c := range manualCases {
+			fmt.Printf("  - %-4s [%-12s] %s (%s)\n", c.Priority, c.ModulePath, c.Title, c.SourcePath)
+		}
 	}
 }
 

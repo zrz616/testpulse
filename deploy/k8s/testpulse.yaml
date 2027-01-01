@@ -99,7 +99,11 @@ spec:
             - name: TESTPULSE_PUBLIC_URL
               value: "https://testpulse.tapmaster.io"
             - name: NO_PROXY
-              value: "localhost,127.0.0.1,.svc,.cluster.local,gitlab.example.com"
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: no-proxy
+                  optional: true
             - name: TESTPULSE_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -116,6 +120,12 @@ spec:
                 secretKeyRef:
                   name: testpulse-secrets
                   key: github-token
+                  optional: true
+            - name: GITLAB_BASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: gitlab-base-url
                   optional: true
             - name: GITLAB_TOKEN
               valueFrom:

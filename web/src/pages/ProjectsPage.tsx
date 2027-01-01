@@ -1,23 +1,34 @@
 import React, { useEffect, useState } from 'react';
 import {
+  CheckCircle2,
   Copy,
   Eye,
   EyeOff,
   FileCode2,
   FolderGit2,
   Globe,
+  Lock,
   Pencil,
   Play,
   Plus,
   RefreshCw,
   Rocket,
+  Search,
   Trash2,
 } from 'lucide-react';
 import { api } from '../api';
 import { ActionButton, Drawer } from '../components/ui';
-import type { Environment, Project, SCMType } from '../types';
+import type {
+  Environment,
+  Project,
+  ProjectRefs,
+  SCMRepoSummary,
+  SCMStatusResponse,
+  SCMType,
+} from '../types';
 
 const SAMPLE_MANIFEST = `version: 1
+manual_path: tests/manual # 可选，自动扫描该目录下 *.yaml 手工用例
 suites:
   - id: smoke-api
     name: API 冒烟测试
@@ -41,6 +52,9 @@ interface KVRow {
 interface ProjectsPageProps {
   projects: Project[];
   selectedProjectId: string;
+  selectedRef: string;
+  projectRefs: ProjectRefs | null;
+  scmStatus: SCMStatusResponse | null;
   envs: Environment[];
   automatedSuites: string[];
   openCreateSignal: number;
@@ -49,6 +63,7 @@ interface ProjectsPageProps {
   onSeedDemo: () => void;
   onReloadAll: () => Promise<void>;
   onReloadProject: (pid: string) => Promise<void>;
+  onRefreshRefs: (pid: string, fallbackBranch?: string) => Promise<void>;
   onRunTriggered: (runId: string) => void;
   onAskConfirm: (title: string, message: string, action: () => Promise<void>) => void;
   onCopy: (text: string) => void;
@@ -58,6 +73,9 @@ interface ProjectsPageProps {
 export function ProjectsPage({
   projects,
   selectedProjectId,
+  selectedRef,
+  projectRefs,
+  scmStatus,
   envs,
   automatedSuites,
   openCreateSignal,
@@ -66,6 +84,7 @@ export function ProjectsPage({
   onSeedDemo,
   onReloadAll,
   onReloadProject,
+  onRefreshRefs,
   onRunTriggered,
   onAskConfirm,
   onCopy,
@@ -75,6 +94,13 @@ export function ProjectsPage({
 
   const [projDrawerOpen, setProjDrawerOpen] = useState(false);
   const [editingProjId, setEditingProjId] = useState<string | null>(null);
+  const [importMode, setImportMode] = useState<'github' | 'gitlab' | 'manual'>('github');
+  const [repoSearch, setRepoSearch] = useState('');
+  const [scmRepos, setScmRepos] = useState<SCMRepoSummary[]>([]);
+  const [loadingRepos, setLoadingRepos] = useState(false);
+  const [repoError, setRepoError] = useState('');
+  const [importingRepoURL, setImportingRepoURL] = useState('');
+  const [autoSyncOnImport, setAutoSyncOnImport] = useState(true);
   const [projForm, setProjForm] = useState({
     name: '',
     description: '',
@@ -82,6 +108,7 @@ export function ProjectsPage({
     repo_url: '',
     scm_base_url: '',
     default_branch: 'main',
+    exclude_branches: '',
     feishu_webhook_url: '',
   });
   const [savingProj, setSavingProj] = useState(false);
@@ -104,8 +131,30 @@ export function ProjectsPage({
   const [triggering, setTriggering] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
+  const fetchSCMRepos = async (provider: 'github' | 'gitlab', query = '') => {
+    setLoadingRepos(true);
+    setRepoError('');
+    try {
+      const list = await api.listSCMRepos(provider, query);
+      setScmRepos(list);
+    } catch (err) {
+      setScmRepos([]);
+      setRepoError((err as Error).message);
+    } finally {
+      setLoadingRepos(false);
+    }
+  };
+
   const openCreateProject = () => {
     setEditingProjId(null);
+    setRepoSearch('');
+    setRepoError('');
+    const defaultMode: 'github' | 'gitlab' | 'manual' = scmStatus?.github.connected
+      ? 'github'
+      : scmStatus?.gitlab.connected
+        ? 'gitlab'
+        : 'github';
+    setImportMode(defaultMode);
     setProjForm({
       name: '',
       description: '',
@@ -113,9 +162,13 @@ export function ProjectsPage({
       repo_url: '',
       scm_base_url: '',
       default_branch: 'main',
+      exclude_branches: '',
       feishu_webhook_url: '',
     });
     setProjDrawerOpen(true);
+    if (defaultMode === 'github' || defaultMode === 'gitlab') {
+      fetchSCMRepos(defaultMode, '');
+    }
   };
 
   useEffect(() => {
@@ -124,8 +177,41 @@ export function ProjectsPage({
     }
   }, [openCreateSignal]);
 
+  const handleImportRepo = async (repo: SCMRepoSummary) => {
+    setImportingRepoURL(repo.repo_url);
+    try {
+      const created = await api.createProject({
+        name: repo.name,
+        description: repo.description || repo.full_name,
+        scm_type: repo.scm_type,
+        repo_url: repo.repo_url,
+        scm_base_url: repo.scm_base_url || '',
+        default_branch: repo.default_branch || 'main',
+      });
+      let syncNote = '';
+      if (autoSyncOnImport) {
+        try {
+          const res = await api.syncManifest(created.id, created.default_branch);
+          syncNote = `，并自动同步了 ${res.synced_automated} 条自动化套件与 ${res.synced_manual} 条 YAML 手工用例`;
+        } catch {
+          syncNote = '（默认分支暂未检测到 .testops.yaml 或 tests/manual/*.yaml，可切换其他分支后再同步）';
+        }
+      }
+      setProjDrawerOpen(false);
+      await onReloadAll();
+      onSelectProject(created.id);
+      await onReloadProject(created.id);
+      onNotify(`已一键导入仓库 ${repo.full_name}${syncNote}`);
+    } catch (err) {
+      onNotify(`导入失败: ${(err as Error).message}`);
+    } finally {
+      setImportingRepoURL('');
+    }
+  };
+
   const openEditProject = (p: Project) => {
     setEditingProjId(p.id);
+    setImportMode('manual');
     setProjForm({
       name: p.name,
       description: p.description || '',
@@ -133,6 +219,7 @@ export function ProjectsPage({
       repo_url: p.repo_url,
       scm_base_url: p.scm_base_url || '',
       default_branch: p.default_branch || 'main',
+      exclude_branches: (p.exclude_branches || []).join(', '),
       feishu_webhook_url: p.feishu_webhook_url || '',
     });
     setProjDrawerOpen(true);
@@ -141,17 +228,35 @@ export function ProjectsPage({
   const handleSaveProject = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingProj(true);
+    const excludeList = projForm.exclude_branches
+      .split(/[,\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const payload = {
+      name: projForm.name,
+      description: projForm.description,
+      scm_type: projForm.scm_type,
+      repo_url: projForm.repo_url,
+      scm_base_url: projForm.scm_base_url,
+      default_branch: projForm.default_branch,
+      exclude_branches: excludeList,
+      feishu_webhook_url: projForm.feishu_webhook_url,
+    };
     try {
       if (editingProjId) {
-        await api.updateProject(editingProjId, projForm);
+        await api.updateProject(editingProjId, payload);
         onNotify(`已更新项目 ${projForm.name}`);
+        await onReloadAll();
+        if (editingProjId === selectedProjectId) {
+          await onRefreshRefs(editingProjId, projForm.default_branch);
+        }
       } else {
-        const created = await api.createProject(projForm);
+        const created = await api.createProject(payload);
         onSelectProject(created.id);
         onNotify(`已创建项目 ${created.name}`);
+        await onReloadAll();
       }
       setProjDrawerOpen(false);
-      await onReloadAll();
     } catch (err) {
       onNotify((err as Error).message);
     } finally {
@@ -216,9 +321,11 @@ export function ProjectsPage({
     if (!selectedProjectId) return;
     setSyncing(true);
     try {
-      const res = await api.syncManifest(selectedProjectId);
+      const res = await api.syncManifest(selectedProjectId, selectedRef);
       await onReloadProject(selectedProjectId);
-      onNotify(`已同步 .testops.yaml，更新 ${res.synced_cases} 条自动化套件`);
+      onNotify(
+        `已同步 ${res.git_ref || selectedRef}：自动化套件 ${res.synced_automated} 条，Git YAML 手工用例 ${res.synced_manual} 条`,
+      );
     } catch (err) {
       onNotify(`同步失败: ${(err as Error).message}`);
     } finally {
@@ -231,7 +338,7 @@ export function ProjectsPage({
       ...prev,
       suite_id: automatedSuites[0] || prev.suite_id || 'smoke-api',
       environment_id: presetEnvId || envs[0]?.id || '',
-      git_ref: currentProject?.default_branch || 'main',
+      git_ref: selectedRef || currentProject?.default_branch || 'main',
     }));
     setTriggerDrawerOpen(true);
   };
@@ -342,9 +449,14 @@ export function ProjectsPage({
               </div>
               {p.description && <p className="text-xs text-slate-400 line-clamp-2">{p.description}</p>}
               <div className="text-xs font-mono text-slate-500 truncate">{p.repo_url}</div>
-              <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 border-t border-slate-800/80">
+              <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 border-t border-slate-800/80 gap-2">
                 <span className="uppercase">{p.scm_type}</span>
-                <span>默认分支: {p.default_branch}</span>
+                <span className="truncate">
+                  默认分支: {p.default_branch}
+                  {p.exclude_branches && p.exclude_branches.length > 0
+                    ? ` · 排除: ${p.exclude_branches.join(', ')}`
+                    : ''}
+                </span>
               </div>
             </div>
           );
@@ -473,82 +585,279 @@ export function ProjectsPage({
       {/* Drawers */}
       <Drawer
         open={projDrawerOpen}
-        title={editingProjId ? '编辑项目配置' : '注册业务仓库'}
-        subtitle="支持 GitHub、GitLab（含自建实例）及本地目录"
+        title={editingProjId ? '编辑项目配置' : '导入 / 注册业务仓库'}
+        subtitle={
+          editingProjId
+            ? '修改仓库配置与通知选项'
+            : '自动复用集群已连接的 GitHub / GitLab 凭证，点选仓库即可一键导入'
+        }
         onClose={() => setProjDrawerOpen(false)}
       >
-        <form onSubmit={handleSaveProject} className="space-y-4 text-sm">
-          <div>
-            <label className="text-xs text-slate-400">项目名称 *</label>
-            <input
-              className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2"
-              placeholder="如 admin-video"
-              value={projForm.name}
-              onChange={(e) => setProjForm({ ...projForm, name: e.target.value })}
-              required
-            />
-          </div>
-          <div className="grid grid-cols-3 gap-2">
-            <div>
-              <label className="text-xs text-slate-400">SCM 类型</label>
-              <select
-                className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-2"
-                value={projForm.scm_type}
-                onChange={(e) =>
-                  setProjForm({ ...projForm, scm_type: e.target.value as SCMType })
-                }
-              >
-                <option value="github">GitHub</option>
-                <option value="gitlab">GitLab</option>
-                <option value="local">Local 目录</option>
-              </select>
+        {!editingProjId && (
+          <div className="mb-4 space-y-3">
+            <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-surface-950 border border-slate-800 text-xs">
+              {[
+                {
+                  id: 'github',
+                  label: scmStatus?.github.connected
+                    ? `GitHub (@${scmStatus.github.username})`
+                    : 'GitHub 仓库',
+                },
+                {
+                  id: 'gitlab',
+                  label: scmStatus?.gitlab.connected
+                    ? `GitLab (@${scmStatus.gitlab.username})`
+                    : 'GitLab 仓库',
+                },
+                { id: 'manual', label: '手动填写' },
+              ].map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => {
+                    const next = m.id as 'github' | 'gitlab' | 'manual';
+                    setImportMode(next);
+                    if (next === 'github' || next === 'gitlab') {
+                      fetchSCMRepos(next, repoSearch);
+                    }
+                  }}
+                  className={`py-1.5 px-2 rounded-md font-medium truncate transition ${
+                    importMode === m.id
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
             </div>
-            <div className="col-span-2">
-              <label className="text-xs text-slate-400">默认分支</label>
+
+            {importMode !== 'manual' && (
+              <div className="space-y-2.5">
+                <div className="flex items-center gap-2">
+                  <div className="flex-1 flex items-center gap-2 bg-surface-800 border border-slate-700 rounded-lg px-3 py-1.5 text-xs">
+                    <Search className="w-3.5 h-3.5 text-slate-400" />
+                    <input
+                      className="flex-1 bg-transparent text-white placeholder:text-slate-500 focus:outline-none"
+                      placeholder={
+                        importMode === 'github'
+                          ? '搜索仓库名（未配 Token 时可输用户名如 zrz616）'
+                          : '搜索 GitLab 项目名...'
+                      }
+                      value={repoSearch}
+                      onChange={(e) => setRepoSearch(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          fetchSCMRepos(importMode, repoSearch);
+                        }
+                      }}
+                    />
+                  </div>
+                  <ActionButton
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    loading={loadingRepos}
+                    onClick={() => fetchSCMRepos(importMode, repoSearch)}
+                  >
+                    刷新
+                  </ActionButton>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoSyncOnImport}
+                    onChange={(e) => setAutoSyncOnImport(e.target.checked)}
+                  />
+                  导入后自动同步默认分支的 <code>.testops.yaml</code> 与{' '}
+                  <code>tests/manual/*.yaml</code>
+                </label>
+
+                {repoError && (
+                  <div className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-lg p-2.5">
+                    拉取列表失败：{repoError}（你也可以切到「手动填写」）
+                  </div>
+                )}
+
+                <div className="max-h-80 overflow-y-auto bg-surface-950/70 border border-slate-800 rounded-xl divide-y divide-slate-800/80">
+                  {loadingRepos && (
+                    <div className="py-8 text-center text-xs text-slate-400">
+                      正在从 {importMode === 'github' ? 'GitHub' : 'GitLab'} 获取仓库列表...
+                    </div>
+                  )}
+                  {!loadingRepos &&
+                    scmRepos
+                      .filter(
+                        (r) =>
+                          !repoSearch.trim() ||
+                          r.full_name.toLowerCase().includes(repoSearch.trim().toLowerCase()) ||
+                          (r.description || '')
+                            .toLowerCase()
+                            .includes(repoSearch.trim().toLowerCase()),
+                      )
+                      .map((r) => {
+                        const imported = projects.some(
+                          (p) =>
+                            p.repo_url.replace(/\.git$/, '').toLowerCase() ===
+                            r.repo_url.replace(/\.git$/, '').toLowerCase(),
+                        );
+                        return (
+                          <div
+                            key={r.repo_url}
+                            className="px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-surface-800/40"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-1.5 text-xs font-medium text-white">
+                                <FolderGit2 className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                                <span className="truncate">{r.full_name}</span>
+                                {r.private && <Lock className="w-3 h-3 text-slate-400 shrink-0" />}
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-surface-800 text-slate-400">
+                                  {r.default_branch}
+                                </span>
+                              </div>
+                              {r.description && (
+                                <p className="text-[11px] text-slate-400 truncate">
+                                  {r.description}
+                                </p>
+                              )}
+                            </div>
+                            {imported ? (
+                              <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300 shrink-0">
+                                <CheckCircle2 className="w-3.5 h-3.5" /> 已导入
+                              </span>
+                            ) : (
+                              <ActionButton
+                                type="button"
+                                variant="primary"
+                                size="xs"
+                                loading={importingRepoURL === r.repo_url}
+                                onClick={() => handleImportRepo(r)}
+                              >
+                                导入
+                              </ActionButton>
+                            )}
+                          </div>
+                        );
+                      })}
+                  {!loadingRepos && scmRepos.length === 0 && !repoError && (
+                    <div className="py-8 text-center text-xs text-slate-500">
+                      未发现可导入的仓库，可输入关键词点「刷新」或切换到「手动填写」。
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {(editingProjId || importMode === 'manual') && (
+          <form onSubmit={handleSaveProject} className="space-y-4 text-sm">
+            <div>
+              <label className="text-xs text-slate-400">项目名称 *</label>
               <input
-                className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono"
-                value={projForm.default_branch}
-                onChange={(e) => setProjForm({ ...projForm, default_branch: e.target.value })}
+                className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2"
+                placeholder="如 admin-video"
+                value={projForm.name}
+                onChange={(e) => setProjForm({ ...projForm, name: e.target.value })}
+                required
               />
             </div>
-          </div>
-          <div>
-            <label className="text-xs text-slate-400">仓库 URL 或本地路径 *</label>
-            <input
-              className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono"
-              placeholder="https://github.com/owner/repo"
-              value={projForm.repo_url}
-              onChange={(e) => setProjForm({ ...projForm, repo_url: e.target.value })}
-              required
-            />
-          </div>
-          <div>
-            <label className="text-xs text-slate-400">自定义 SCM Base URL（可选，如自建 GitLab）</label>
-            <input
-              className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono"
-              placeholder="https://gitlab.example.com"
-              value={projForm.scm_base_url}
-              onChange={(e) => setProjForm({ ...projForm, scm_base_url: e.target.value })}
-            />
-          </div>
-          <div>
-            <label className="text-xs text-slate-400">飞书 Webhook URL（可选）</label>
-            <input
-              className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono"
-              placeholder="留空则使用集群默认飞书群"
-              value={projForm.feishu_webhook_url}
-              onChange={(e) => setProjForm({ ...projForm, feishu_webhook_url: e.target.value })}
-            />
-          </div>
-          <div className="pt-2 flex justify-end gap-2">
-            <ActionButton type="button" variant="ghost" onClick={() => setProjDrawerOpen(false)}>
-              取消
-            </ActionButton>
-            <ActionButton type="submit" variant="primary" loading={savingProj}>
-              {editingProjId ? '保存修改' : '创建项目'}
-            </ActionButton>
-          </div>
-        </form>
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="text-xs text-slate-400">SCM 类型</label>
+                <select
+                  className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-2"
+                  value={projForm.scm_type}
+                  onChange={(e) =>
+                    setProjForm({ ...projForm, scm_type: e.target.value as SCMType })
+                  }
+                >
+                  <option value="github">GitHub</option>
+                  <option value="gitlab">GitLab</option>
+                  <option value="local">Local 目录</option>
+                </select>
+              </div>
+              <div className="col-span-2">
+                <label className="text-xs text-slate-400">默认分支</label>
+                <input
+                  className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono"
+                  value={projForm.default_branch}
+                  onChange={(e) => setProjForm({ ...projForm, default_branch: e.target.value })}
+                />
+              </div>
+            </div>
+            <div>
+              <label className="text-xs text-slate-400">仓库 URL 或本地路径 *</label>
+              <input
+                className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono"
+                placeholder="https://github.com/owner/repo"
+                value={projForm.repo_url}
+                onChange={(e) => setProjForm({ ...projForm, repo_url: e.target.value })}
+                required
+              />
+            </div>
+            <div>
+              <label className="text-xs text-slate-400">自定义 SCM Base URL（可选，如自建 GitLab）</label>
+              <input
+                className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono"
+                placeholder="https://gitlab.example.com"
+                value={projForm.scm_base_url}
+                onChange={(e) => setProjForm({ ...projForm, scm_base_url: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="text-xs text-slate-400">
+                排除分支规则（可选，逗号分隔，支持 <code>*</code> 通配符）
+              </label>
+              <input
+                className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono text-xs"
+                placeholder="如：gitops*, gh-pages, dependabot/*"
+                value={projForm.exclude_branches}
+                onChange={(e) => setProjForm({ ...projForm, exclude_branches: e.target.value })}
+              />
+              <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
+                <span className="text-[11px] text-slate-500">快捷添加：</span>
+                {['gitops*', 'gh-pages', 'dependabot/*', 'renovate/*'].map((pat) => (
+                  <button
+                    key={pat}
+                    type="button"
+                    onClick={() => {
+                      const cur = projForm.exclude_branches
+                        .split(/[,\n]/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      if (!cur.includes(pat)) {
+                        setProjForm({ ...projForm, exclude_branches: [...cur, pat].join(', ') });
+                      }
+                    }}
+                    className="px-1.5 py-0.5 text-[11px] font-mono rounded bg-surface-800 border border-slate-700 text-slate-300 hover:border-indigo-400 hover:text-white"
+                  >
+                    + {pat}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div>
+              <label className="text-xs text-slate-400">飞书 Webhook URL（可选）</label>
+              <input
+                className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono"
+                placeholder="留空则使用集群默认飞书群"
+                value={projForm.feishu_webhook_url}
+                onChange={(e) => setProjForm({ ...projForm, feishu_webhook_url: e.target.value })}
+              />
+            </div>
+            <div className="pt-2 flex justify-end gap-2">
+              <ActionButton type="button" variant="ghost" onClick={() => setProjDrawerOpen(false)}>
+                取消
+              </ActionButton>
+              <ActionButton type="submit" variant="primary" loading={savingProj}>
+                {editingProjId ? '保存修改' : '创建项目'}
+              </ActionButton>
+            </div>
+          </form>
+        )}
       </Drawer>
 
       <Drawer
@@ -685,12 +994,30 @@ export function ProjectsPage({
           </div>
           <div className="grid grid-cols-2 gap-2">
             <div>
-              <label className="text-xs text-slate-400">Git Ref（分支/Tag）</label>
-              <input
-                className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono"
-                value={triggerForm.git_ref}
-                onChange={(e) => setTriggerForm({ ...triggerForm, git_ref: e.target.value })}
-              />
+              <label className="text-xs text-slate-400">Git 分支 / Tag</label>
+              {projectRefs && projectRefs.branches.length > 0 ? (
+                <select
+                  className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-2 font-mono text-xs"
+                  value={triggerForm.git_ref}
+                  onChange={(e) => setTriggerForm({ ...triggerForm, git_ref: e.target.value })}
+                >
+                  {!projectRefs.branches.some((b) => b.name === triggerForm.git_ref) &&
+                    triggerForm.git_ref && (
+                      <option value={triggerForm.git_ref}>{triggerForm.git_ref}</option>
+                    )}
+                  {projectRefs.branches.map((b) => (
+                    <option key={b.name} value={b.name}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono"
+                  value={triggerForm.git_ref}
+                  onChange={(e) => setTriggerForm({ ...triggerForm, git_ref: e.target.value })}
+                />
+              )}
             </div>
             <div>
               <label className="text-xs text-slate-400">预设环境</label>

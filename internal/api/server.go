@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/zrz616/testpulse/internal/domain"
+	"github.com/zrz616/testpulse/internal/scm"
 	"github.com/zrz616/testpulse/internal/service"
 	"github.com/zrz616/testpulse/internal/store"
 )
@@ -35,12 +36,17 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/dashboard", s.handleDashboard)
 
+	// SCM Discovery (cluster-configured GitHub / GitLab status & repositories)
+	mux.HandleFunc("GET /api/v1/scm/status", s.handleSCMStatus)
+	mux.HandleFunc("GET /api/v1/scm/repos", s.handleListSCMRepos)
+
 	// Projects
 	mux.HandleFunc("GET /api/v1/projects", s.handleListProjects)
 	mux.HandleFunc("POST /api/v1/projects", s.handleCreateProject)
 	mux.HandleFunc("GET /api/v1/projects/{id}", s.handleGetProject)
 	mux.HandleFunc("PUT /api/v1/projects/{id}", s.handleUpdateProject)
 	mux.HandleFunc("DELETE /api/v1/projects/{id}", s.handleDeleteProject)
+	mux.HandleFunc("GET /api/v1/projects/{id}/refs", s.handleListProjectRefs)
 	mux.HandleFunc("POST /api/v1/projects/{id}/sync", s.handleSyncManifest)
 	mux.HandleFunc("POST /api/v1/projects/{id}/junit", s.handleIngestJUnit)
 
@@ -172,17 +178,169 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleSyncManifest(w http.ResponseWriter, r *http.Request) {
-	ref := r.URL.Query().Get("ref")
-	manifest, synced, err := s.Orch.SyncManifest(r.Context(), r.PathValue("id"), ref)
+func (s *Server) handleSCMStatus(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	gh := s.Orch.SCM.CheckGitHubStatus(ctx)
+	gl := s.Orch.SCM.CheckGitLabStatus(ctx, r.URL.Query().Get("gitlab_base_url"))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"github": gh,
+		"gitlab": gl,
+	})
+}
+
+func (s *Server) handleListSCMRepos(w http.ResponseWriter, r *http.Request) {
+	scmType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scm_type")))
+	if scmType == "" {
+		scmType = "github"
+	}
+	q := r.URL.Query().Get("q")
+	switch scmType {
+	case "github":
+		repos, err := s.Orch.SCM.ListGitHubRepos(r.Context(), q)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, repos)
+	case "gitlab":
+		repos, err := s.Orch.SCM.ListGitLabRepos(r.Context(), r.URL.Query().Get("base_url"), q)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, repos)
+	default:
+		writeBadRequest(w, "scm_type must be github or gitlab")
+	}
+}
+
+func isBranchExcluded(branch, defaultBranch string, patterns []string) bool {
+	if branch == "" || branch == defaultBranch {
+		return false
+	}
+	b := strings.ToLower(strings.TrimSpace(branch))
+	for _, pat := range patterns {
+		p := strings.ToLower(strings.TrimSpace(pat))
+		if p == "" {
+			continue
+		}
+		if matchWildcard(b, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchWildcard matches '*' against any sequence of characters (including '/').
+func matchWildcard(s, pattern string) bool {
+	if pattern == "*" {
+		return true
+	}
+	parts := strings.Split(pattern, "*")
+	if len(parts) == 1 {
+		return s == pattern
+	}
+	if !strings.HasPrefix(s, parts[0]) {
+		return false
+	}
+	rest := s[len(parts[0]):]
+	for _, mid := range parts[1 : len(parts)-1] {
+		idx := strings.Index(rest, mid)
+		if idx < 0 {
+			return false
+		}
+		rest = rest[idx+len(mid):]
+	}
+	return strings.HasSuffix(rest, parts[len(parts)-1])
+}
+
+func (s *Server) handleListProjectRefs(w http.ResponseWriter, r *http.Request) {
+	project, err := s.Store.GetProject(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"manifest":     manifest,
-		"synced_cases": synced,
+	defBranch := project.DefaultBranch
+	if defBranch == "" {
+		defBranch = "main"
+	}
+	provider, err := s.Orch.SCM.ForProject(project)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	branches, brErr := provider.ListBranches(r.Context())
+	prs, _ := provider.ListOpenPRs(r.Context())
+	if brErr != nil && len(branches) == 0 {
+		// Graceful fallback: still return default branch so UI stays usable offline
+		branches = []scm.BranchInfo{{Name: defBranch}}
+	}
+	if prs == nil {
+		prs = []scm.PullRequestInfo{}
+	}
+
+	includeExcluded := strings.EqualFold(r.URL.Query().Get("include_excluded"), "true")
+	if !includeExcluded {
+		var patterns []string
+		if s.Orch != nil && len(s.Orch.Cfg.ExcludeBranches) > 0 {
+			patterns = append(patterns, s.Orch.Cfg.ExcludeBranches...)
+		}
+		if len(project.ExcludeBranches) > 0 {
+			patterns = append(patterns, project.ExcludeBranches...)
+		}
+		if raw, fErr := provider.FetchFile(r.Context(), defBranch, ".testops.yaml"); fErr == nil {
+			if m, mErr := domain.ParseManifest(raw); mErr == nil && len(m.ExcludeBranches) > 0 {
+				patterns = append(patterns, m.ExcludeBranches...)
+			}
+		}
+		if len(patterns) > 0 {
+			filteredBranches := make([]scm.BranchInfo, 0, len(branches))
+			for _, b := range branches {
+				if !isBranchExcluded(b.Name, defBranch, patterns) {
+					filteredBranches = append(filteredBranches, b)
+				}
+			}
+			branches = filteredBranches
+
+			filteredPRs := make([]scm.PullRequestInfo, 0, len(prs))
+			for _, pr := range prs {
+				if !isBranchExcluded(pr.Branch, defBranch, patterns) {
+					filteredPRs = append(filteredPRs, pr)
+				}
+			}
+			prs = filteredPRs
+		}
+	}
+
+	// Ensure default branch is present and sorted first
+	hasDef := false
+	for i, b := range branches {
+		if b.Name == defBranch {
+			hasDef = true
+			if i > 0 {
+				branches[0], branches[i] = branches[i], branches[0]
+			}
+			break
+		}
+	}
+	if !hasDef {
+		branches = append([]scm.BranchInfo{{Name: defBranch}}, branches...)
+	}
+	writeJSON(w, http.StatusOK, scm.ProjectRefs{
+		DefaultBranch: defBranch,
+		Branches:      branches,
+		PullRequests:  prs,
 	})
+}
+
+func (s *Server) handleSyncManifest(w http.ResponseWriter, r *http.Request) {
+	ref := r.URL.Query().Get("ref")
+	res, err := s.Orch.SyncManifest(r.Context(), r.PathValue("id"), ref)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleIngestJUnit(w http.ResponseWriter, r *http.Request) {
@@ -316,13 +474,7 @@ func (s *Server) handleListPlans(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreatePlan(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name        string   `json:"name"`
-		Description string   `json:"description"`
-		GitRef      string   `json:"git_ref"`
-		PRNumber    int      `json:"pr_number"`
-		CaseIDs     []string `json:"case_ids"`
-	}
+	var req service.CreatePlanRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeBadRequest(w, err.Error())
 		return
@@ -331,13 +483,7 @@ func (s *Server) handleCreatePlan(w http.ResponseWriter, r *http.Request) {
 		writeBadRequest(w, "name is required")
 		return
 	}
-	plan, err := s.Store.CreateTestPlan(r.Context(), domain.TestPlan{
-		ProjectID:   r.PathValue("id"),
-		Name:        req.Name,
-		Description: req.Description,
-		GitRef:      req.GitRef,
-		PRNumber:    req.PRNumber,
-	}, req.CaseIDs)
+	plan, err := s.Orch.CreatePlan(r.Context(), r.PathValue("id"), req)
 	if err != nil {
 		writeErr(w, err)
 		return

@@ -39,10 +39,52 @@ type IssueOutput struct {
 	State  string
 }
 
+type RepoSummary struct {
+	SCMType       domain.SCMType `json:"scm_type"`
+	Name          string         `json:"name"`
+	FullName      string         `json:"full_name"`
+	Description   string         `json:"description,omitempty"`
+	RepoURL       string         `json:"repo_url"`
+	SCMBaseURL    string         `json:"scm_base_url,omitempty"`
+	DefaultBranch string         `json:"default_branch"`
+	Private       bool           `json:"private"`
+}
+
+type BranchInfo struct {
+	Name      string `json:"name"`
+	CommitSHA string `json:"commit_sha,omitempty"`
+	Protected bool   `json:"protected,omitempty"`
+}
+
+type PullRequestInfo struct {
+	Number    int    `json:"number"`
+	Title     string `json:"title"`
+	Branch    string `json:"branch"`
+	CommitSHA string `json:"commit_sha,omitempty"`
+	URL       string `json:"url,omitempty"`
+	Author    string `json:"author,omitempty"`
+}
+
+type ProjectRefs struct {
+	DefaultBranch string            `json:"default_branch"`
+	Branches      []BranchInfo      `json:"branches"`
+	PullRequests  []PullRequestInfo `json:"pull_requests"`
+}
+
+type ProviderStatus struct {
+	Configured bool   `json:"configured"`
+	Connected  bool   `json:"connected"`
+	Username   string `json:"username,omitempty"`
+	BaseURL    string `json:"base_url,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
 // Provider abstracts GitHub and GitLab operations for TestPulse.
 type Provider interface {
 	Type() domain.SCMType
 	FetchFile(ctx context.Context, ref, path string) ([]byte, error)
+	ListBranches(ctx context.Context) ([]BranchInfo, error)
+	ListOpenPRs(ctx context.Context) ([]PullRequestInfo, error)
 	UpdateCommitStatus(ctx context.Context, input CommitStatusInput) error
 	PostPRComment(ctx context.Context, prNumber int, body string) error
 	CreateIssue(ctx context.Context, input IssueInput) (IssueOutput, error)
@@ -50,22 +92,32 @@ type Provider interface {
 
 // Factory constructs an SCM provider for a given project.
 type Factory struct {
-	GitHubToken string
-	GitLabToken string
+	GitHubToken   string
+	GitHubBaseURL string
+	GitLabToken   string
+	GitLabBaseURL string
 }
 
 func (f Factory) ForProject(p domain.Project) (Provider, error) {
 	switch p.SCMType {
 	case domain.SCMGitHub:
 		token := resolveToken(p.SCMCredentialRef, f.GitHubToken)
-		owner, repo, baseURL, err := parseRepoCoordinates(p.RepoURL, p.SCMBaseURL, "https://api.github.com")
+		defaultBase := f.GitHubBaseURL
+		if defaultBase == "" {
+			defaultBase = "https://api.github.com"
+		}
+		owner, repo, baseURL, err := parseRepoCoordinates(p.RepoURL, p.SCMBaseURL, defaultBase)
 		if err != nil {
 			return nil, err
 		}
 		return NewGitHubProvider(baseURL, owner, repo, token), nil
 	case domain.SCMGitLab:
 		token := resolveToken(p.SCMCredentialRef, f.GitLabToken)
-		owner, repo, baseURL, err := parseRepoCoordinates(p.RepoURL, p.SCMBaseURL, "")
+		overrideBase := p.SCMBaseURL
+		if overrideBase == "" {
+			overrideBase = f.GitLabBaseURL
+		}
+		owner, repo, baseURL, err := parseRepoCoordinates(p.RepoURL, overrideBase, "")
 		if err != nil {
 			return nil, err
 		}
