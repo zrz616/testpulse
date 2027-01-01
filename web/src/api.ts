@@ -14,11 +14,55 @@ import type {
   TestRun,
 } from './types';
 
+const API_KEY_STORAGE = 'testpulse_api_key';
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(cb: () => void) {
+  unauthorizedHandler = cb;
+}
+
+export function getStoredApiKey(): string {
+  try {
+    return localStorage.getItem(API_KEY_STORAGE) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredApiKey(key: string) {
+  try {
+    if (key.trim()) {
+      localStorage.setItem(API_KEY_STORAGE, key.trim());
+    } else {
+      localStorage.removeItem(API_KEY_STORAGE);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function buildEventsUrl(runId: string): string {
+  const key = getStoredApiKey();
+  const base = `/api/v1/runs/${runId}/events`;
+  return key ? `${base}?api_key=${encodeURIComponent(key)}` : base;
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
-    ...init,
-  });
+  const apiKey = getStoredApiKey();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string>) ?? {}),
+  };
+  if (apiKey) {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+
+  const res = await fetch(url, { ...init, headers });
+  if (res.status === 401) {
+    unauthorizedHandler?.();
+    throw new Error('需要有效的 API Key（HTTP 401）');
+  }
   if (!res.ok) {
     const text = await res.text();
     let msg = text;
@@ -40,6 +84,8 @@ export const api = {
   listProjects: () => request<Project[]>('/api/v1/projects'),
   createProject: (body: Partial<Project>) =>
     request<Project>('/api/v1/projects', { method: 'POST', body: JSON.stringify(body) }),
+  updateProject: (id: string, body: Partial<Project>) =>
+    request<Project>(`/api/v1/projects/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
   deleteProject: (id: string) =>
     request<void>(`/api/v1/projects/${id}`, { method: 'DELETE' }),
   syncManifest: (projectId: string, ref = '') =>
@@ -55,6 +101,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  updateEnvironment: (envId: string, body: Partial<Environment>) =>
+    request<Environment>(`/api/v1/environments/${envId}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
   deleteEnvironment: (envId: string) =>
     request<void>(`/api/v1/environments/${envId}`, { method: 'DELETE' }),
 
@@ -63,6 +114,11 @@ export const api = {
   createCase: (projectId: string, body: Partial<TestCase>) =>
     request<TestCase>(`/api/v1/projects/${projectId}/cases`, {
       method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateCase: (caseId: string, body: Partial<TestCase>) =>
+    request<TestCase>(`/api/v1/cases/${caseId}`, {
+      method: 'PUT',
       body: JSON.stringify(body),
     }),
   deleteCase: (caseId: string) =>
@@ -143,10 +199,17 @@ export const api = {
       body: JSON.stringify({ title }),
     }),
   ingestJUnit: async (projectId: string, suiteId: string, gitRef: string, xmlText: string) => {
+    const apiKey = getStoredApiKey();
+    const headers: Record<string, string> = { 'Content-Type': 'application/xml' };
+    if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
     const res = await fetch(
       `/api/v1/projects/${projectId}/junit?suite_id=${encodeURIComponent(suiteId)}&git_ref=${encodeURIComponent(gitRef)}`,
-      { method: 'POST', headers: { 'Content-Type': 'application/xml' }, body: xmlText },
+      { method: 'POST', headers, body: xmlText },
     );
+    if (res.status === 401) {
+      unauthorizedHandler?.();
+      throw new Error('需要有效的 API Key（HTTP 401）');
+    }
     if (!res.ok) throw new Error(await res.text());
     return (await res.json()) as TestRun;
   },

@@ -47,6 +47,7 @@ func (s *Server) Routes() http.Handler {
 	// Environments
 	mux.HandleFunc("GET /api/v1/projects/{id}/environments", s.handleListEnvironments)
 	mux.HandleFunc("POST /api/v1/projects/{id}/environments", s.handleCreateEnvironment)
+	mux.HandleFunc("PUT /api/v1/environments/{id}", s.handleUpdateEnvironment)
 	mux.HandleFunc("DELETE /api/v1/environments/{id}", s.handleDeleteEnvironment)
 
 	// Test Cases
@@ -225,6 +226,25 @@ func (s *Server) handleCreateEnvironment(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleUpdateEnvironment(w http.ResponseWriter, r *http.Request) {
+	var env domain.Environment
+	if err := decodeJSON(r, &env); err != nil {
+		writeBadRequest(w, err.Error())
+		return
+	}
+	env.ID = r.PathValue("id")
+	if strings.TrimSpace(env.Name) == "" || strings.TrimSpace(env.BaseURL) == "" {
+		writeBadRequest(w, "name and base_url are required")
+		return
+	}
+	updated, err := s.Store.UpdateEnvironment(r.Context(), env)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleDeleteEnvironment(w http.ResponseWriter, r *http.Request) {
@@ -766,6 +786,9 @@ func (s *Server) withOptionalAPIKey(next http.Handler) http.Handler {
 			auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 			if auth == "" {
 				auth = r.Header.Get("X-API-Key")
+			}
+			if auth == "" {
+				auth = r.URL.Query().Get("api_key")
 			}
 			if auth != key {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized: invalid API key"})
