@@ -14,4 +14,4 @@ resources:
 images:
   - name: harbor.tapmaster.io/testpulse/testpulse
     newName: ghcr.io/zrz616/testpulse
-    newTag: "main-19-ab8a5bf"
+    newTag: "main-22-2cfc3da"
