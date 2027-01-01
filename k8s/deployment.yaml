@@ -1,0 +1,90 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: testpulse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: testpulse
+  template:
+    metadata:
+      labels:
+        app: testpulse
+    spec:
+      containers:
+        - name: testpulse
+          image: harbor.tapmaster.io/testpulse/testpulse:init
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          env:
+            - name: TESTPULSE_ADDR
+              value: ":8080"
+            - name: TESTPULSE_EXECUTOR
+              value: "local"
+            - name: TESTPULSE_PUBLIC_URL
+              value: "https://testpulse.tapmaster.io"
+            - name: HTTP_PROXY
+              value: "http://10.42.0.1:17890"
+            - name: HTTPS_PROXY
+              value: "http://10.42.0.1:17890"
+            - name: NO_PROXY
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: no-proxy
+                  optional: true
+            - name: TESTPULSE_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: database-url
+            - name: TESTPULSE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: api-key
+                  optional: true
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: github-token
+                  optional: true
+            - name: GITLAB_BASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: gitlab-base-url
+                  optional: true
+            - name: GITLAB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: gitlab-token
+                  optional: true
+            - name: FEISHU_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: feishu-webhook-url
+                  optional: true
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 512Mi

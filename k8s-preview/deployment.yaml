@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: testpulse-preview
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: testpulse-preview
+  template:
+    metadata:
+      labels:
+        app: testpulse-preview
+    spec:
+      containers:
+        - name: testpulse
+          image: ghcr.io/zrz616/testpulse:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          env:
+            - name: TESTPULSE_ADDR
+              value: ":8080"
+            - name: TESTPULSE_EXECUTOR
+              value: "local"
+            - name: TESTPULSE_PUBLIC_URL
+              value: "https://testpulse-preview.tapmaster.io"
+            - name: HTTP_PROXY
+              value: "http://10.42.0.1:17890"
+            - name: HTTPS_PROXY
+              value: "http://10.42.0.1:17890"
+            - name: NO_PROXY
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: no-proxy
+                  optional: true
+            - name: GITLAB_BASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: gitlab-base-url
+                  optional: true
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: github-token
+                  optional: true
+            - name: GITLAB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: gitlab-token
+                  optional: true
+            - name: FEISHU_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: testpulse-secrets
+                  key: feishu-webhook-url
+                  optional: true
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8080
+            initialDelaySeconds: 8
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              memory: 256Mi

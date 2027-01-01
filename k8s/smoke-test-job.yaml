@@ -1,0 +1,42 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: testpulse-smoke
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 120
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: smoke
+          image: node:22-bookworm-slim
+          imagePullPolicy: IfNotPresent
+          command:
+            - node
+            - -e
+            - |
+              (async () => {
+                const base = 'http://testpulse.testpulse.svc:8080';
+                for (let i = 0; i < 15; i++) {
+                  try {
+                    const h = await fetch(`${base}/api/v1/health`);
+                    if (h.ok) break;
+                  } catch {}
+                  await new Promise(r => setTimeout(r, 2000));
+                }
+                const healthRes = await fetch(`${base}/api/v1/health`);
+                const health = await healthRes.json();
+                if (healthRes.status !== 200 || health.status !== 'ok') {
+                  throw new Error(`Health failed: ${healthRes.status} ${JSON.stringify(health)}`);
+                }
+                const uiRes = await fetch(`${base}/`);
+                const html = await uiRes.text();
+                if (uiRes.status !== 200 || !html.includes('TestPulse')) {
+                  throw new Error(`Embedded UI check failed: ${uiRes.status}`);
+                }
+                console.log('✅ TestPulse PostSync smoke passed:', health);
+              })().catch(err => { console.error(err); process.exit(1); });
