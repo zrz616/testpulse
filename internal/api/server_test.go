@@ -430,6 +430,91 @@ cases:
 	}
 }
 
+func TestSCMDiscoveryStatusReposAndProjectRefs(t *testing.T) {
+	mockGitHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/user":
+			_, _ = w.Write([]byte(`{"login":"zrz616"}`))
+		case "/user/repos":
+			_, _ = w.Write([]byte(`[{"name":"testpulse","full_name":"zrz616/testpulse","description":"Git-native testing","html_url":"https://github.com/zrz616/testpulse","default_branch":"main","private":false}]`))
+		case "/repos/zrz616/testpulse/branches":
+			_, _ = w.Write([]byte(`[{"name":"feat/git-manual-cases","commit":{"sha":"abc1234"}},{"name":"main","protected":true,"commit":{"sha":"def5678"}}]`))
+		case "/repos/zrz616/testpulse/pulls":
+			_, _ = w.Write([]byte(`[{"number":2,"title":"feat: Git-native YAML manual cases","html_url":"https://github.com/zrz616/testpulse/pull/2","user":{"login":"zrz616"},"head":{"ref":"feat/git-manual-cases","sha":"abc1234"}}]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockGitHub.Close()
+
+	st := store.NewMemoryStore()
+	cfg := config.Config{GitHubToken: "ghp_mock"}
+	orch := service.NewOrchestrator(cfg, st)
+	orch.SCM.GitHubBaseURL = mockGitHub.URL
+	srv := NewServer(st, orch, nil)
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	// 1. /api/v1/scm/status reports connected GitHub identity
+	resp, err := http.Get(ts.URL + "/api/v1/scm/status")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("scm status failed: err=%v resp=%v", err, resp)
+	}
+	var stOut struct {
+		GitHub struct {
+			Connected bool   `json:"connected"`
+			Username  string `json:"username"`
+		} `json:"github"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&stOut)
+	resp.Body.Close()
+	if !stOut.GitHub.Connected || stOut.GitHub.Username != "zrz616" {
+		t.Fatalf("unexpected scm status: %+v", stOut)
+	}
+
+	// 2. /api/v1/scm/repos lists discoverable GitHub repositories
+	repoResp, _ := http.Get(ts.URL + "/api/v1/scm/repos?scm_type=github")
+	var repos []map[string]any
+	_ = json.NewDecoder(repoResp.Body).Decode(&repos)
+	repoResp.Body.Close()
+	if len(repos) != 1 || repos[0]["full_name"] != "zrz616/testpulse" {
+		t.Fatalf("unexpected scm repos: %+v", repos)
+	}
+
+	// 3. /api/v1/projects/{id}/refs returns branches (default sorted first) + open PRs
+	var proj domain.Project
+	postJSON(t, ts.URL+"/api/v1/projects", map[string]any{
+		"name":           "testpulse",
+		"scm_type":       "github",
+		"repo_url":       "https://github.com/zrz616/testpulse",
+		"default_branch": "main",
+	}, http.StatusCreated, &proj)
+
+	refsResp, err := http.Get(ts.URL + "/api/v1/projects/" + proj.ID + "/refs")
+	if err != nil || refsResp.StatusCode != http.StatusOK {
+		t.Fatalf("project refs failed: err=%v resp=%v", err, refsResp)
+	}
+	var refs struct {
+		DefaultBranch string `json:"default_branch"`
+		Branches      []struct {
+			Name string `json:"name"`
+		} `json:"branches"`
+		PullRequests []struct {
+			Number int    `json:"number"`
+			Branch string `json:"branch"`
+		} `json:"pull_requests"`
+	}
+	_ = json.NewDecoder(refsResp.Body).Decode(&refs)
+	refsResp.Body.Close()
+	if len(refs.Branches) != 2 || refs.Branches[0].Name != "main" {
+		t.Fatalf("expected default branch first, got %+v", refs.Branches)
+	}
+	if len(refs.PullRequests) != 1 || refs.PullRequests[0].Number != 2 || refs.PullRequests[0].Branch != "feat/git-manual-cases" {
+		t.Fatalf("unexpected open PRs: %+v", refs.PullRequests)
+	}
+}
+
 func postJSON(t *testing.T, url string, body any, wantStatus int, dst any) {
 	t.Helper()
 	var raw []byte

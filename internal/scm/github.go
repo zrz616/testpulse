@@ -39,6 +39,136 @@ func NewGitHubProvider(baseURL, owner, repo, token string) *GitHubProvider {
 
 func (g *GitHubProvider) Type() domain.SCMType { return domain.SCMGitHub }
 
+func (g *GitHubProvider) ListBranches(ctx context.Context) ([]BranchInfo, error) {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/branches?per_page=100", g.baseURL, g.owner, g.repo)
+	var raw []struct {
+		Name      string `json:"name"`
+		Protected bool   `json:"protected"`
+		Commit    struct {
+			SHA string `json:"sha"`
+		} `json:"commit"`
+	}
+	if err := g.doJSON(ctx, http.MethodGet, endpoint, nil, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]BranchInfo, 0, len(raw))
+	for _, b := range raw {
+		out = append(out, BranchInfo{
+			Name:      b.Name,
+			CommitSHA: b.Commit.SHA,
+			Protected: b.Protected,
+		})
+	}
+	return out, nil
+}
+
+func (g *GitHubProvider) ListOpenPRs(ctx context.Context) ([]PullRequestInfo, error) {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&per_page=50", g.baseURL, g.owner, g.repo)
+	var raw []struct {
+		Number  int    `json:"number"`
+		Title   string `json:"title"`
+		HTMLURL string `json:"html_url"`
+		User    struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Head struct {
+			Ref string `json:"ref"`
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	if err := g.doJSON(ctx, http.MethodGet, endpoint, nil, &raw); err != nil {
+		return nil, err
+	}
+	out := make([]PullRequestInfo, 0, len(raw))
+	for _, pr := range raw {
+		out = append(out, PullRequestInfo{
+			Number:    pr.Number,
+			Title:     pr.Title,
+			Branch:    pr.Head.Ref,
+			CommitSHA: pr.Head.SHA,
+			URL:       pr.HTMLURL,
+			Author:    pr.User.Login,
+		})
+	}
+	return out, nil
+}
+
+func (f Factory) CheckGitHubStatus(ctx context.Context) ProviderStatus {
+	base := f.GitHubBaseURL
+	if base == "" {
+		base = "https://api.github.com"
+	}
+	st := ProviderStatus{
+		Configured: strings.TrimSpace(f.GitHubToken) != "",
+		BaseURL:    "https://github.com",
+	}
+	if !st.Configured {
+		return st
+	}
+	p := NewGitHubProvider(base, "", "", f.GitHubToken)
+	var user struct {
+		Login string `json:"login"`
+	}
+	if err := p.doJSON(ctx, http.MethodGet, p.baseURL+"/user", nil, &user); err != nil {
+		st.Error = err.Error()
+		return st
+	}
+	st.Connected = true
+	st.Username = user.Login
+	return st
+}
+
+func (f Factory) ListGitHubRepos(ctx context.Context, query string) ([]RepoSummary, error) {
+	base := f.GitHubBaseURL
+	if base == "" {
+		base = "https://api.github.com"
+	}
+	p := NewGitHubProvider(base, "", "", f.GitHubToken)
+	q := strings.TrimSpace(query)
+	var endpoint string
+	if strings.TrimSpace(f.GitHubToken) != "" {
+		endpoint = p.baseURL + "/user/repos?sort=updated&per_page=100&affiliation=owner,collaborator,organization_member"
+	} else if q != "" && !strings.Contains(q, " ") && !strings.Contains(q, "/") {
+		endpoint = fmt.Sprintf("%s/users/%s/repos?sort=updated&per_page=50", p.baseURL, url.PathEscape(q))
+	} else {
+		return []RepoSummary{}, nil
+	}
+	var raw []struct {
+		Name          string `json:"name"`
+		FullName      string `json:"full_name"`
+		Description   string `json:"description"`
+		HTMLURL       string `json:"html_url"`
+		DefaultBranch string `json:"default_branch"`
+		Private       bool   `json:"private"`
+	}
+	if err := p.doJSON(ctx, http.MethodGet, endpoint, nil, &raw); err != nil {
+		return nil, err
+	}
+	ql := strings.ToLower(q)
+	out := make([]RepoSummary, 0, len(raw))
+	for _, r := range raw {
+		if f.GitHubToken != "" && ql != "" &&
+			!strings.Contains(strings.ToLower(r.FullName), ql) &&
+			!strings.Contains(strings.ToLower(r.Description), ql) {
+			continue
+		}
+		defBr := r.DefaultBranch
+		if defBr == "" {
+			defBr = "main"
+		}
+		out = append(out, RepoSummary{
+			SCMType:       domain.SCMGitHub,
+			Name:          r.Name,
+			FullName:      r.FullName,
+			Description:   r.Description,
+			RepoURL:       r.HTMLURL,
+			DefaultBranch: defBr,
+			Private:       r.Private,
+		})
+	}
+	return out, nil
+}
+
 func (g *GitHubProvider) FetchFile(ctx context.Context, ref, path string) ([]byte, error) {
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/contents/%s", g.baseURL, g.owner, g.repo, strings.TrimLeft(path, "/"))
 	if ref != "" {

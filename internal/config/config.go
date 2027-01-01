@@ -16,6 +16,7 @@ type Config struct {
 	WebhookSecret    string
 	GitHubToken      string
 	GitLabToken      string
+	GitLabBaseURL    string
 	FeishuWebhookURL string
 	NoProxyHosts     []string
 }
@@ -40,6 +41,7 @@ func Load() Config {
 		WebhookSecret:    strings.TrimSpace(os.Getenv("TESTPULSE_WEBHOOK_SECRET")),
 		GitHubToken:      os.Getenv("GITHUB_TOKEN"),
 		GitLabToken:      os.Getenv("GITLAB_TOKEN"),
+		GitLabBaseURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("GITLAB_BASE_URL")), "/"),
 		FeishuWebhookURL: os.Getenv("FEISHU_WEBHOOK_URL"),
 		NoProxyHosts:     noProxy,
 	}

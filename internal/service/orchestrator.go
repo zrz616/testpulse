@@ -95,8 +95,9 @@ func NewOrchestrator(cfg config.Config, st store.Store) *Orchestrator {
 		Cfg:   cfg,
 		Store: st,
 		SCM: scm.Factory{
-			GitHubToken: cfg.GitHubToken,
-			GitLabToken: cfg.GitLabToken,
+			GitHubToken:   cfg.GitHubToken,
+			GitLabToken:   cfg.GitLabToken,
+			GitLabBaseURL: cfg.GitLabBaseURL,
 		},
 		Feishu: notify.NewFeishuNotifier(),
 		Runners: map[domain.RunnerType]runner.Runner{

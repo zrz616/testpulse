@@ -216,3 +216,48 @@ export interface PerfBaseline {
   metrics: PerfMetrics;
   created_at: string;
 }
+
+export interface SCMProviderStatus {
+  configured: boolean;
+  connected: boolean;
+  username?: string;
+  base_url?: string;
+  error?: string;
+}
+
+export interface SCMStatusResponse {
+  github: SCMProviderStatus;
+  gitlab: SCMProviderStatus;
+}
+
+export interface SCMRepoSummary {
+  scm_type: SCMType;
+  name: string;
+  full_name: string;
+  description?: string;
+  repo_url: string;
+  scm_base_url?: string;
+  default_branch: string;
+  private: boolean;
+}
+
+export interface BranchInfo {
+  name: string;
+  commit_sha?: string;
+  protected?: boolean;
+}
+
+export interface PullRequestInfo {
+  number: number;
+  title: string;
+  branch: string;
+  commit_sha?: string;
+  url?: string;
+  author?: string;
+}
+
+export interface ProjectRefs {
+  default_branch: string;
+  branches: BranchInfo[];
+  pull_requests: PullRequestInfo[];
+}

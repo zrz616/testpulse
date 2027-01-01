@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/zrz616/testpulse/internal/domain"
+	"github.com/zrz616/testpulse/internal/scm"
 	"github.com/zrz616/testpulse/internal/service"
 	"github.com/zrz616/testpulse/internal/store"
 )
@@ -35,12 +36,17 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/dashboard", s.handleDashboard)
 
+	// SCM Discovery (cluster-configured GitHub / GitLab status & repositories)
+	mux.HandleFunc("GET /api/v1/scm/status", s.handleSCMStatus)
+	mux.HandleFunc("GET /api/v1/scm/repos", s.handleListSCMRepos)
+
 	// Projects
 	mux.HandleFunc("GET /api/v1/projects", s.handleListProjects)
 	mux.HandleFunc("POST /api/v1/projects", s.handleCreateProject)
 	mux.HandleFunc("GET /api/v1/projects/{id}", s.handleGetProject)
 	mux.HandleFunc("PUT /api/v1/projects/{id}", s.handleUpdateProject)
 	mux.HandleFunc("DELETE /api/v1/projects/{id}", s.handleDeleteProject)
+	mux.HandleFunc("GET /api/v1/projects/{id}/refs", s.handleListProjectRefs)
 	mux.HandleFunc("POST /api/v1/projects/{id}/sync", s.handleSyncManifest)
 	mux.HandleFunc("POST /api/v1/projects/{id}/junit", s.handleIngestJUnit)
 
@@ -170,6 +176,87 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleSCMStatus(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	gh := s.Orch.SCM.CheckGitHubStatus(ctx)
+	gl := s.Orch.SCM.CheckGitLabStatus(ctx, r.URL.Query().Get("gitlab_base_url"))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"github": gh,
+		"gitlab": gl,
+	})
+}
+
+func (s *Server) handleListSCMRepos(w http.ResponseWriter, r *http.Request) {
+	scmType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scm_type")))
+	if scmType == "" {
+		scmType = "github"
+	}
+	q := r.URL.Query().Get("q")
+	switch scmType {
+	case "github":
+		repos, err := s.Orch.SCM.ListGitHubRepos(r.Context(), q)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, repos)
+	case "gitlab":
+		repos, err := s.Orch.SCM.ListGitLabRepos(r.Context(), r.URL.Query().Get("base_url"), q)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, repos)
+	default:
+		writeBadRequest(w, "scm_type must be github or gitlab")
+	}
+}
+
+func (s *Server) handleListProjectRefs(w http.ResponseWriter, r *http.Request) {
+	project, err := s.Store.GetProject(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	defBranch := project.DefaultBranch
+	if defBranch == "" {
+		defBranch = "main"
+	}
+	provider, err := s.Orch.SCM.ForProject(project)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	branches, brErr := provider.ListBranches(r.Context())
+	prs, _ := provider.ListOpenPRs(r.Context())
+	if brErr != nil && len(branches) == 0 {
+		// Graceful fallback: still return default branch so UI stays usable offline
+		branches = []scm.BranchInfo{{Name: defBranch}}
+	}
+	if prs == nil {
+		prs = []scm.PullRequestInfo{}
+	}
+	// Ensure default branch is present and sorted first
+	hasDef := false
+	for i, b := range branches {
+		if b.Name == defBranch {
+			hasDef = true
+			if i > 0 {
+				branches[0], branches[i] = branches[i], branches[0]
+			}
+			break
+		}
+	}
+	if !hasDef {
+		branches = append([]scm.BranchInfo{{Name: defBranch}}, branches...)
+	}
+	writeJSON(w, http.StatusOK, scm.ProjectRefs{
+		DefaultBranch: defBranch,
+		Branches:      branches,
+		PullRequests:  prs,
+	})
 }
 
 func (s *Server) handleSyncManifest(w http.ResponseWriter, r *http.Request) {

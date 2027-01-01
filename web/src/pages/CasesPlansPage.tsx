@@ -18,6 +18,7 @@ import type {
   ManualStatus,
   ManualStep,
   PlanItem,
+  ProjectRefs,
   PublishPlanResponse,
   TestCase,
   TestPlan,
@@ -44,10 +45,14 @@ const MANUAL_STATUS_OPTIONS: { value: ManualStatus; label: string; activeCls: st
 
 interface CasesPlansPageProps {
   selectedProjectId: string;
+  selectedRef: string;
+  selectedPRNumber: number;
+  projectRefs: ProjectRefs | null;
   cases: TestCase[];
   plans: TestPlan[];
   selectedPlanId: string;
   seedingDemo: boolean;
+  onSelectRef: (ref: string, prNumber?: number) => void;
   onSelectPlan: (planId: string) => void;
   onReloadProject: (pid: string) => Promise<void>;
   onCreateProject: () => void;
@@ -59,10 +64,14 @@ interface CasesPlansPageProps {
 
 export function CasesPlansPage({
   selectedProjectId,
+  selectedRef,
+  selectedPRNumber,
+  projectRefs,
   cases,
   plans,
   selectedPlanId,
   seedingDemo,
+  onSelectRef,
   onSelectPlan,
   onReloadProject,
   onCreateProject,
@@ -98,8 +107,7 @@ export function CasesPlansPage({
   });
   const [savingCase, setSavingCase] = useState(false);
 
-  // Git YAML sync bar in Case Catalog
-  const [syncRef, setSyncRef] = useState('main');
+  // Git YAML sync bar in Case Catalog (synced with global branch selector)
   const [syncingGit, setSyncingGit] = useState(false);
   const [showYamlGuide, setShowYamlGuide] = useState(false);
 
@@ -177,10 +185,13 @@ export function CasesPlansPage({
 
   const openCreatePlan = () => {
     const hasGitManual = cases.some((c) => c.kind === 'manual' && !!c.source_path);
+    const activeRef = selectedRef || projectRefs?.default_branch || 'main';
+    const defaultName =
+      selectedPRNumber > 0 ? `PR #${selectedPRNumber} 验收 (${activeRef})` : `${activeRef} 验收计划`;
     setPlanForm({
-      name: '',
-      git_ref: 'main',
-      pr_number: '',
+      name: defaultName,
+      git_ref: activeRef,
+      pr_number: selectedPRNumber > 0 ? String(selectedPRNumber) : '',
       description: '',
       sync_from_git: cases.length === 0 || hasGitManual,
       selectedCaseIds: cases.filter((c) => !c.source_path || !hasGitManual).map((c) => c.id),
@@ -192,7 +203,8 @@ export function CasesPlansPage({
     if (!selectedProjectId) return;
     setSyncingGit(true);
     try {
-      const res = await api.syncManifest(selectedProjectId, syncRef.trim());
+      const targetRef = selectedRef || projectRefs?.default_branch || 'main';
+      const res = await api.syncManifest(selectedProjectId, targetRef);
       await onReloadProject(selectedProjectId);
       onNotify(
         `已从分支 ${res.git_ref} 同步：Git YAML 手工用例 ${res.synced_manual} 条，自动化套件 ${res.synced_automated} 条`,
@@ -761,12 +773,17 @@ export function CasesPlansPage({
               <div className="flex items-center gap-2 flex-wrap">
                 <div className="flex items-center gap-1.5 bg-surface-950 border border-slate-700 rounded-lg px-2 py-1 text-xs">
                   <GitBranch className="w-3.5 h-3.5 text-emerald-400" />
-                  <input
-                    className="w-28 bg-transparent text-slate-200 font-mono focus:outline-none"
-                    placeholder="分支/Tag"
-                    value={syncRef}
-                    onChange={(e) => setSyncRef(e.target.value)}
-                  />
+                  <select
+                    className="bg-transparent text-emerald-200 font-mono focus:outline-none max-w-[180px]"
+                    value={selectedRef || 'main'}
+                    onChange={(e) => onSelectRef(e.target.value, 0)}
+                  >
+                    {(projectRefs?.branches || [{ name: selectedRef || 'main' }]).map((b) => (
+                      <option key={b.name} value={b.name} className="bg-surface-900">
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <ActionButton
                   variant="primary"
@@ -774,7 +791,7 @@ export function CasesPlansPage({
                   loading={syncingGit}
                   onClick={handleSyncGitCases}
                 >
-                  <RefreshCw className="w-3 h-3" /> 从 Git 同步 YAML
+                  <RefreshCw className="w-3 h-3" /> 从 {selectedRef || 'main'} 同步 YAML
                 </ActionButton>
                 <ActionButton
                   variant="ghost"
@@ -1028,18 +1045,48 @@ export function CasesPlansPage({
           </div>
           <div className="grid grid-cols-2 gap-2">
             <div>
-              <label className="text-xs text-slate-400">目标分支 / Tag</label>
-              <input
-                className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono"
-                value={planForm.git_ref}
-                onChange={(e) => setPlanForm({ ...planForm, git_ref: e.target.value })}
-              />
+              <label className="text-xs text-slate-400">目标分支 / PR</label>
+              {projectRefs && projectRefs.branches.length > 0 ? (
+                <select
+                  className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-2.5 py-2 font-mono text-xs"
+                  value={planForm.git_ref}
+                  onChange={(e) => {
+                    const nextRef = e.target.value;
+                    const matchedPR = projectRefs.pull_requests.find((p) => p.branch === nextRef);
+                    setPlanForm({
+                      ...planForm,
+                      git_ref: nextRef,
+                      pr_number: matchedPR ? String(matchedPR.number) : planForm.pr_number,
+                    });
+                  }}
+                >
+                  {!projectRefs.branches.some((b) => b.name === planForm.git_ref) &&
+                    planForm.git_ref && (
+                      <option value={planForm.git_ref}>{planForm.git_ref}</option>
+                    )}
+                  {projectRefs.branches.map((b) => {
+                    const pr = projectRefs.pull_requests.find((p) => p.branch === b.name);
+                    return (
+                      <option key={b.name} value={b.name}>
+                        {b.name}
+                        {pr ? ` (PR #${pr.number})` : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              ) : (
+                <input
+                  className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono"
+                  value={planForm.git_ref}
+                  onChange={(e) => setPlanForm({ ...planForm, git_ref: e.target.value })}
+                />
+              )}
             </div>
             <div>
               <label className="text-xs text-slate-400">关联 PR / MR 号（可选）</label>
               <input
                 className="mt-1 w-full bg-surface-800 border border-slate-700 rounded-lg px-3 py-2 font-mono"
-                placeholder="如 61"
+                placeholder="选 PR 分支会自动带入"
                 value={planForm.pr_number}
                 onChange={(e) => setPlanForm({ ...planForm, pr_number: e.target.value })}
               />
