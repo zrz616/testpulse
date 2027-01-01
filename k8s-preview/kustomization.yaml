@@ -11,4 +11,4 @@ resources:
 
 images:
   - name: ghcr.io/zrz616/testpulse
-    newTag: "pr-2-0b0fcc4"
+    newTag: "pr-4-69d5b78"
