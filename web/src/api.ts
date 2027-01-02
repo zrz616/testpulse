@@ -225,6 +225,24 @@ export const api = {
     duration?: string;
   }) =>
     request<TestRun>('/api/v1/runs', { method: 'POST', body: JSON.stringify(body) }),
+  triggerQuickK6: (body: {
+    project_id: string;
+    suite_name?: string;
+    custom_script?: string;
+    method?: string;
+    url?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    profile?: 'constant' | 'ramp' | 'qps' | 'spike';
+    vus?: number;
+    target_rps?: number;
+    duration?: string;
+    expected_status?: number;
+    p95_threshold_ms?: number;
+    max_error_rate?: number;
+    think_time_ms?: number;
+  }) =>
+    request<TestRun>('/api/v1/k6/quick-run', { method: 'POST', body: JSON.stringify(body) }),
   getRunDetail: (runId: string) =>
     request<{ run: TestRun; results: RunResult[] }>(`/api/v1/runs/${runId}`),
   cancelRun: (runId: string) =>

@@ -9,29 +9,55 @@ import {
   Rocket,
   Terminal,
 } from 'lucide-react';
+import { K6ToolsPanel } from '../components/K6ToolsPanel';
 import { ActionButton, StatusBadge } from '../components/ui';
-import type { DashboardStats, Project } from '../types';
+import type {
+  DashboardStats,
+  Environment,
+  PerfBaseline,
+  Project,
+  TestCase,
+  TestRun,
+} from '../types';
 
 interface DashboardPageProps {
   stats: DashboardStats | null;
   projects: Project[];
+  selectedProjectId: string;
+  selectedRef: string;
+  envs: Environment[];
+  cases: TestCase[];
+  runs: TestRun[];
+  baselines: PerfBaseline[];
   refreshing: boolean;
   seedingDemo: boolean;
   onRefresh: () => void;
   onSeedDemo: () => void;
+  onRunTriggered: (runId: string) => void;
   onOpenRun: (runId: string) => void;
   onNavigate: (tab: 'projects' | 'runs' | 'cases' | 'schedules') => void;
+  onCopy: (text: string) => void;
+  onNotify: (msg: string) => void;
 }
 
 export function DashboardPage({
   stats,
   projects,
+  selectedProjectId,
+  selectedRef,
+  envs,
+  cases,
+  runs,
+  baselines,
   refreshing,
   seedingDemo,
   onRefresh,
   onSeedDemo,
+  onRunTriggered,
   onOpenRun,
   onNavigate,
+  onCopy,
+  onNotify,
 }: DashboardPageProps) {
   const isEmpty = projects.length === 0;
 
@@ -166,6 +192,22 @@ export function DashboardPage({
           </div>
         ))}
       </div>
+
+      {/* k6 Load Testing & Traffic Simulation Workbench */}
+      {!isEmpty && (
+        <K6ToolsPanel
+          selectedProjectId={selectedProjectId}
+          selectedRef={selectedRef}
+          envs={envs}
+          cases={cases}
+          runs={runs}
+          baselines={baselines}
+          onRunTriggered={onRunTriggered}
+          onOpenRun={onOpenRun}
+          onCopy={onCopy}
+          onNotify={onNotify}
+        />
+      )}
 
       {/* Recent Runs Table */}
       <div className="bg-surface-900 border border-slate-800 rounded-xl overflow-hidden">

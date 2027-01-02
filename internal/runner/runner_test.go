@@ -126,3 +126,39 @@ func TestParseJUnitXML(t *testing.T) {
 		t.Fatalf("unexpected junit summary: %+v", summary)
 	}
 }
+
+func TestBuildQuickK6ScriptProfilesAndScenariosDetection(t *testing.T) {
+	for _, tc := range []struct {
+		profile string
+		want    string
+	}{
+		{"constant", "executor: 'constant-vus'"},
+		{"ramp", "executor: 'ramping-vus'"},
+		{"qps", "executor: 'constant-arrival-rate'"},
+		{"spike", "traffic_spike:"},
+	} {
+		script, err := BuildQuickK6Script(QuickK6Spec{
+			Method:         "GET",
+			URL:            "https://example.com/api/health",
+			Profile:        tc.profile,
+			VUs:            20,
+			TargetRPS:      40,
+			Duration:       "20s",
+			ExpectedStatus: 200,
+			P95ThresholdMs: 300,
+		})
+		if err != nil {
+			t.Fatalf("profile %s failed: %v", tc.profile, err)
+		}
+		if !strings.Contains(script, tc.want) {
+			t.Fatalf("profile %s missing %q in:\n%s", tc.profile, tc.want, script)
+		}
+		if !scriptUsesScenarios([]byte(script)) {
+			t.Fatalf("expected scriptUsesScenarios=true for profile %s", tc.profile)
+		}
+	}
+
+	if _, err := BuildQuickK6Script(QuickK6Spec{URL: "ftp://bad"}); err == nil {
+		t.Fatal("expected error for non-http URL")
+	}
+}

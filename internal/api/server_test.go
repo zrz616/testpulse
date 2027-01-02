@@ -592,6 +592,12 @@ cases:
 	if impOut.Imported != 1 {
 		t.Fatalf("expected 1 imported case, got %+v", impOut)
 	}
+
+	// 4. Quick k6 run validation rejects invalid URL cleanly
+	postJSON(t, ts.URL+"/api/v1/k6/quick-run", map[string]any{
+		"project_id": proj.ID,
+		"url":        "not-a-url",
+	}, http.StatusBadRequest, nil)
 }
 
 func postJSON(t *testing.T, url string, body any, wantStatus int, dst any) {

@@ -584,12 +584,24 @@ export default function App() {
             <DashboardPage
               stats={stats}
               projects={projects}
+              selectedProjectId={selectedProjectId}
+              selectedRef={selectedRef}
+              envs={envs}
+              cases={cases}
+              runs={runs}
+              baselines={baselines}
               refreshing={refreshing}
               seedingDemo={seedingDemo}
               onRefresh={loadCore}
               onSeedDemo={handleSeedDemo}
+              onRunTriggered={async (runId) => {
+                await loadCore();
+                openRun(runId);
+              }}
               onOpenRun={openRun}
               onNavigate={(t) => setTab(t)}
+              onCopy={handleCopy}
+              onNotify={notify}
             />
           )}
 

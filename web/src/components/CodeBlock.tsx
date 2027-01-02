@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
-export type CodeLanguage = 'yaml' | 'json' | 'bash' | 'log' | 'markdown' | 'text';
+export type CodeLanguage = 'yaml' | 'json' | 'javascript' | 'bash' | 'log' | 'markdown' | 'text';
 
 interface CodeBlockProps {
   code: string;
@@ -16,6 +16,7 @@ interface CodeBlockProps {
 const LANG_LABEL: Record<CodeLanguage, string> = {
   yaml: 'YAML',
   json: 'JSON',
+  javascript: 'k6 JS',
   bash: 'cURL / Bash',
   log: 'LOG',
   markdown: 'Markdown',
@@ -25,6 +26,7 @@ const LANG_LABEL: Record<CodeLanguage, string> = {
 const LANG_BADGE_CLS: Record<CodeLanguage, string> = {
   yaml: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
   json: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+  javascript: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
   bash: 'bg-violet-500/15 text-violet-300 border-violet-500/30',
   log: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
   markdown: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
@@ -299,6 +301,60 @@ function renderMarkdownLine(line: string): React.ReactNode {
   return <span className="text-slate-200">{nodes}</span>;
 }
 
+function renderJsLine(line: string): React.ReactNode {
+  if (/^\s*\/\//.test(line)) {
+    return <span className="text-slate-500 italic">{line}</span>;
+  }
+  const tokenRegex =
+    /(\/\/.*$)|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|\b(import|from|export|const|let|var|default|function|return|if|else|true|false|null)\b|\b(\d+(?:\.\d+)?)\b|\b([a-zA-Z_$][\w$]*)(\s*:)/g;
+  const nodes: React.ReactNode[] = [];
+  let last = 0;
+  let match: RegExpExecArray | null;
+  let idx = 0;
+  while ((match = tokenRegex.exec(line)) !== null) {
+    if (match.index > last) nodes.push(line.slice(last, match.index));
+    if (match[1]) {
+      nodes.push(
+        <span key={idx++} className="text-slate-500 italic">
+          {match[1]}
+        </span>,
+      );
+    } else if (match[2]) {
+      nodes.push(
+        <span key={idx++} className="text-emerald-300">
+          {match[2]}
+        </span>,
+      );
+    } else if (match[3]) {
+      nodes.push(
+        <span key={idx++} className="text-fuchsia-300 font-medium">
+          {match[3]}
+        </span>,
+      );
+    } else if (match[4]) {
+      nodes.push(
+        <span key={idx++} className="text-amber-300">
+          {match[4]}
+        </span>,
+      );
+    } else if (match[5]) {
+      nodes.push(
+        <span key={idx++} className="text-sky-300">
+          {match[5]}
+        </span>,
+      );
+      nodes.push(
+        <span key={idx++} className="text-slate-500">
+          {match[6]}
+        </span>,
+      );
+    }
+    last = tokenRegex.lastIndex;
+  }
+  if (last < line.length) nodes.push(line.slice(last));
+  return <span className="text-slate-200">{nodes}</span>;
+}
+
 export function CodeBlock({
   code,
   language = 'text',
@@ -364,6 +420,7 @@ export function CodeBlock({
               let rowCls = '';
               if (language === 'yaml') rendered = renderYamlLine(line);
               else if (language === 'json') rendered = renderJsonLine(line);
+              else if (language === 'javascript') rendered = renderJsLine(line);
               else if (language === 'bash') rendered = renderBashLine(line);
               else if (language === 'markdown') rendered = renderMarkdownLine(line);
               else if (language === 'log') {

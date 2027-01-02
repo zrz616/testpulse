@@ -79,6 +79,7 @@ func (s *Server) Routes() http.Handler {
 	// Test Runs & Reports
 	mux.HandleFunc("GET /api/v1/runs", s.handleListRuns)
 	mux.HandleFunc("POST /api/v1/runs", s.handleTriggerRun)
+	mux.HandleFunc("POST /api/v1/k6/quick-run", s.handleQuickK6Run)
 	mux.HandleFunc("GET /api/v1/runs/{id}", s.handleGetRunDetail)
 	mux.HandleFunc("POST /api/v1/runs/{id}/cancel", s.handleCancelRun)
 	mux.HandleFunc("GET /api/v1/runs/{id}/events", s.handleRunEvents)
@@ -735,6 +736,28 @@ func (s *Server) handleTriggerRun(w http.ResponseWriter, r *http.Request) {
 	run, err := s.Orch.TriggerRun(r.Context(), req)
 	if err != nil {
 		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, run)
+}
+
+func (s *Server) handleQuickK6Run(w http.ResponseWriter, r *http.Request) {
+	var req service.QuickK6RunRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeBadRequest(w, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.ProjectID) == "" {
+		writeBadRequest(w, "project_id is required")
+		return
+	}
+	if strings.TrimSpace(req.CustomScript) == "" && strings.TrimSpace(req.URL) == "" {
+		writeBadRequest(w, "url or custom_script is required")
+		return
+	}
+	run, err := s.Orch.TriggerQuickK6Run(r.Context(), req)
+	if err != nil {
+		writeBadRequest(w, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusAccepted, run)

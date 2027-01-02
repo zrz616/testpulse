@@ -403,6 +403,172 @@ func (o *Orchestrator) TriggerRun(ctx context.Context, req TriggerRunRequest) (d
 	return run, nil
 }
 
+type QuickK6RunRequest struct {
+	ProjectID    string `json:"project_id"`
+	SuiteName    string `json:"suite_name,omitempty"`
+	CustomScript string `json:"custom_script,omitempty"`
+	Sync         bool   `json:"sync,omitempty"`
+	runner.QuickK6Spec
+}
+
+// TriggerQuickK6Run executes an ad-hoc k6 load test (generated from QuickK6Spec or custom JS)
+// without requiring the script to be committed to Git first.
+func (o *Orchestrator) TriggerQuickK6Run(ctx context.Context, req QuickK6RunRequest) (domain.TestRun, error) {
+	project, err := o.Store.GetProject(ctx, req.ProjectID)
+	if err != nil {
+		return domain.TestRun{}, err
+	}
+	scriptContent := strings.TrimSpace(req.CustomScript)
+	if scriptContent == "" {
+		scriptContent, err = runner.BuildQuickK6Script(req.QuickK6Spec)
+		if err != nil {
+			return domain.TestRun{}, err
+		}
+	}
+	suiteID := strings.TrimSpace(req.SuiteName)
+	if suiteID == "" {
+		prof := strings.TrimSpace(req.Profile)
+		if prof == "" {
+			prof = "constant"
+		}
+		suiteID = "quick-k6-" + prof
+	}
+
+	run, err := o.Store.CreateTestRun(ctx, domain.TestRun{
+		ProjectID:     project.ID,
+		SuiteID:       suiteID,
+		RunnerType:    domain.RunnerK6,
+		TriggerSource: "manual",
+		GitRef:        "quick-k6",
+		TargetBaseURL: strings.TrimSpace(req.URL),
+		Status:        domain.RunQueued,
+	})
+	if err != nil {
+		return domain.TestRun{}, err
+	}
+
+	suiteCfg := domain.SuiteConfig{
+		ID:     suiteID,
+		Name:   suiteID,
+		Type:   domain.RunnerK6,
+		Script: "quick_load.js",
+		Defaults: domain.K6Defaults{
+			VUs:      req.VUs,
+			Duration: req.Duration,
+		},
+		Thresholds: domain.ThresholdConfig{
+			MaxErrorRate: req.MaxErrorRate,
+		},
+	}
+
+	if req.Sync {
+		o.executeInlineK6(ctx, project, run, suiteCfg, scriptContent)
+		return o.Store.GetTestRun(ctx, run.ID)
+	}
+	go o.executeInlineK6(context.Background(), project, run, suiteCfg, scriptContent)
+	return run, nil
+}
+
+func (o *Orchestrator) executeInlineK6(parentCtx context.Context, project domain.Project, run domain.TestRun, suite domain.SuiteConfig, scriptContent string) {
+	ctx, cancel := context.WithCancel(parentCtx)
+	o.cancelMu.Lock()
+	o.cancels[run.ID] = cancel
+	o.cancelMu.Unlock()
+	defer func() {
+		cancel()
+		o.cancelMu.Lock()
+		delete(o.cancels, run.ID)
+		o.cancelMu.Unlock()
+	}()
+
+	now := time.Now().UTC()
+	run.Status = domain.RunRunning
+	run.StartedAt = &now
+	_ = o.Store.UpdateTestRun(ctx, run)
+
+	var logBuilder strings.Builder
+	logf := func(line string) {
+		ts := time.Now().Format("15:04:05")
+		entry := fmt.Sprintf("[%s] %s", ts, line)
+		logBuilder.WriteString(entry + "\n")
+		o.LogHub.Publish(run.ID, entry)
+	}
+
+	reportURL := fmt.Sprintf("%s/#/runs/%s", o.Cfg.PublicURL, run.ID)
+	failRun := func(err error) {
+		fin := time.Now().UTC()
+		if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
+			run.Status = domain.RunCancelled
+			logf("CANCELLED: quick k6 run aborted")
+		} else {
+			run.Status = domain.RunError
+			logf("ERROR: " + err.Error())
+		}
+		run.FinishedAt = &fin
+		run.Logs = logBuilder.String()
+		_ = o.Store.UpdateTestRun(context.Background(), run)
+		o.postCallbacks(context.Background(), nil, project, run, reportURL)
+	}
+
+	workDir, err := os.MkdirTemp("", "testpulse-quick-k6-*")
+	if err != nil {
+		failRun(err)
+		return
+	}
+	defer os.RemoveAll(workDir)
+
+	if err := os.WriteFile(filepath.Join(workDir, "quick_load.js"), []byte(scriptContent), 0644); err != nil {
+		failRun(err)
+		return
+	}
+
+	rImpl, ok := o.Runners[domain.RunnerK6]
+	if !ok {
+		failRun(fmt.Errorf("k6 runner not registered"))
+		return
+	}
+	execOut, err := rImpl.Execute(ctx, runner.ExecutionRequest{
+		RunID:         run.ID,
+		WorkspaceDir:  workDir,
+		Suite:         suite,
+		TargetBaseURL: run.TargetBaseURL,
+		ExecutorMode:  o.Cfg.ExecutorMode,
+		LogFunc:       logf,
+	})
+	if err != nil {
+		failRun(err)
+		return
+	}
+
+	passed := execOut.Passed
+	if execOut.Summary.Perf != nil {
+		if base, bErr := o.Store.GetPerfBaseline(ctx, project.ID, suite.ID); bErr == nil {
+			diff := runner.ComparePerfBaseline(*execOut.Summary.Perf, base, suite.Thresholds)
+			execOut.Summary.BaselineDiff = &diff
+			if diff.Regressed {
+				passed = false
+				logf("BASELINE REGRESSION: " + diff.Reason)
+			}
+		}
+	}
+
+	if err := o.Store.SaveRunResults(ctx, run.ID, execOut.Results); err != nil {
+		logf("warn: save results failed: " + err.Error())
+	}
+
+	fin := time.Now().UTC()
+	run.FinishedAt = &fin
+	run.Summary = execOut.Summary
+	run.Logs = logBuilder.String()
+	if passed {
+		run.Status = domain.RunPassed
+	} else {
+		run.Status = domain.RunFailed
+	}
+	_ = o.Store.UpdateTestRun(ctx, run)
+	o.postCallbacks(ctx, nil, project, run, reportURL)
+}
+
 func (o *Orchestrator) executeRun(parentCtx context.Context, project domain.Project, run domain.TestRun, vars map[string]string, vusOverride int, durOverride string) {
 	ctx, cancel := context.WithCancel(parentCtx)
 	o.cancelMu.Lock()

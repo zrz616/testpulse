@@ -31,9 +31,11 @@ func (k *K6Runner) Execute(ctx context.Context, req ExecutionRequest) (Execution
 	if !filepath.IsAbs(absScript) {
 		absScript = filepath.Join(req.WorkspaceDir, absScript)
 	}
-	if _, err := os.Stat(absScript); err != nil {
+	scriptBytes, err := os.ReadFile(absScript)
+	if err != nil {
 		return ExecutionOutput{}, fmt.Errorf("k6 script not found at %s: %w", absScript, err)
 	}
+	usesScenarios := scriptUsesScenarios(scriptBytes)
 
 	tmpDir, err := os.MkdirTemp("", "testpulse-k6-*")
 	if err != nil {
@@ -66,11 +68,13 @@ func (k *K6Runner) Execute(ctx context.Context, req ExecutionRequest) (Execution
 	var cmd *exec.Cmd
 	if _, err := exec.LookPath("k6"); err == nil && req.ExecutorMode != "docker" {
 		args := []string{"run", "--summary-export", summaryFile}
-		if vus > 0 {
-			args = append(args, "--vus", strconv.Itoa(vus))
-		}
-		if dur != "" {
-			args = append(args, "--duration", dur)
+		if !usesScenarios {
+			if vus > 0 {
+				args = append(args, "--vus", strconv.Itoa(vus))
+			}
+			if dur != "" {
+				args = append(args, "--duration", dur)
+			}
 		}
 		args = append(args, absScript)
 		cmd = exec.CommandContext(ctx, "k6", args...)
@@ -92,11 +96,13 @@ func (k *K6Runner) Execute(ctx context.Context, req ExecutionRequest) (Execution
 			args = append(args, "-e", fmt.Sprintf("%s=%s", ek, ev))
 		}
 		args = append(args, "grafana/k6:0.55.0", "run", "--summary-export", "/out/summary.json")
-		if vus > 0 {
-			args = append(args, "--vus", strconv.Itoa(vus))
-		}
-		if dur != "" {
-			args = append(args, "--duration", dur)
+		if !usesScenarios {
+			if vus > 0 {
+				args = append(args, "--vus", strconv.Itoa(vus))
+			}
+			if dur != "" {
+				args = append(args, "--duration", dur)
+			}
 		}
 		args = append(args, "/work/"+relScript)
 		cmd = exec.CommandContext(ctx, "docker", args...)
@@ -265,4 +271,211 @@ func ComparePerfBaseline(current domain.PerfMetrics, base domain.PerfBaseline, t
 		diff.Reason = "性能表现稳定，符合基线预期"
 	}
 	return diff
+}
+
+func scriptUsesScenarios(raw []byte) bool {
+	s := string(raw)
+	return strings.Contains(s, "scenarios:") || strings.Contains(s, `"scenarios":`)
+}
+
+// QuickK6Spec describes an ad-hoc URL load test or traffic simulation triggered from Dashboard.
+type QuickK6Spec struct {
+	Method         string            `json:"method"`
+	URL            string            `json:"url"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Body           string            `json:"body,omitempty"`
+	Profile        string            `json:"profile"` // constant | ramp | qps | spike
+	VUs            int               `json:"vus"`
+	TargetRPS      int               `json:"target_rps"`
+	Duration       string            `json:"duration"`
+	ExpectedStatus int               `json:"expected_status"`
+	P95ThresholdMs int               `json:"p95_threshold_ms"`
+	MaxErrorRate   float64           `json:"max_error_rate"`
+	ThinkTimeMs    int               `json:"think_time_ms"`
+}
+
+// BuildQuickK6Script renders a safe, idiomatic k6 script using native k6 scenarios.
+func BuildQuickK6Script(spec QuickK6Spec) (string, error) {
+	targetURL := strings.TrimSpace(spec.URL)
+	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+		return "", fmt.Errorf("url must start with http:// or https://")
+	}
+	method := strings.ToUpper(strings.TrimSpace(spec.Method))
+	switch method {
+	case "", "GET":
+		method = "GET"
+	case "POST", "PUT", "PATCH", "DELETE", "HEAD":
+	default:
+		return "", fmt.Errorf("unsupported HTTP method %q", spec.Method)
+	}
+
+	profile := strings.ToLower(strings.TrimSpace(spec.Profile))
+	if profile == "" {
+		profile = "constant"
+	}
+	vus := spec.VUs
+	if vus <= 0 {
+		vus = 10
+	}
+	if vus > 500 {
+		vus = 500
+	}
+	targetRPS := spec.TargetRPS
+	if targetRPS <= 0 {
+		targetRPS = 20
+	}
+	if targetRPS > 1000 {
+		targetRPS = 1000
+	}
+	durStr := strings.TrimSpace(spec.Duration)
+	if durStr == "" {
+		durStr = "15s"
+	}
+	parsedDur, err := time.ParseDuration(durStr)
+	if err != nil || parsedDur <= 0 {
+		return "", fmt.Errorf("invalid duration %q (use e.g. 15s, 30s, 1m)", durStr)
+	}
+	if parsedDur > 10*time.Minute {
+		parsedDur = 10 * time.Minute
+		durStr = "10m"
+	}
+	expectedStatus := spec.ExpectedStatus
+	if expectedStatus <= 0 {
+		expectedStatus = 200
+	}
+	p95Limit := spec.P95ThresholdMs
+	if p95Limit <= 0 {
+		p95Limit = 500
+	}
+	maxErr := spec.MaxErrorRate
+	if maxErr <= 0 {
+		maxErr = 0.01
+	}
+	thinkMs := spec.ThinkTimeMs
+	if thinkMs < 0 {
+		thinkMs = 0
+	}
+	if thinkMs == 0 && profile != "qps" {
+		thinkMs = 100
+	}
+
+	var scenarioBlock string
+	switch profile {
+	case "ramp":
+		sec := int(parsedDur.Seconds())
+		if sec < 6 {
+			sec = 6
+		}
+		up := maxInt(2, sec/4)
+		down := maxInt(2, sec/4)
+		hold := maxInt(2, sec-up-down)
+		scenarioBlock = fmt.Sprintf(`    ramping_load: {
+      executor: 'ramping-vus',
+      startVUs: 1,
+      stages: [
+        { duration: '%ds', target: %d },
+        { duration: '%ds', target: %d },
+        { duration: '%ds', target: 0 },
+      ],
+    },`, up, vus, hold, vus, down)
+	case "qps":
+		preVUs := maxInt(5, targetRPS/2)
+		if preVUs > 200 {
+			preVUs = 200
+		}
+		maxVUs := maxInt(preVUs*2, vus)
+		if maxVUs > 500 {
+			maxVUs = 500
+		}
+		scenarioBlock = fmt.Sprintf(`    constant_qps: {
+      executor: 'constant-arrival-rate',
+      rate: %d,
+      timeUnit: '1s',
+      duration: %q,
+      preAllocatedVUs: %d,
+      maxVUs: %d,
+    },`, targetRPS, durStr, preVUs, maxVUs)
+	case "spike":
+		sec := int(parsedDur.Seconds())
+		if sec < 8 {
+			sec = 8
+		}
+		baseVUs := maxInt(1, vus/5)
+		warm := maxInt(2, sec/5)
+		surge := maxInt(2, sec/5)
+		peak := maxInt(2, sec/3)
+		cool := maxInt(2, sec-warm-surge-peak)
+		scenarioBlock = fmt.Sprintf(`    traffic_spike: {
+      executor: 'ramping-vus',
+      startVUs: %d,
+      stages: [
+        { duration: '%ds', target: %d },
+        { duration: '%ds', target: %d },
+        { duration: '%ds', target: %d },
+        { duration: '%ds', target: %d },
+      ],
+    },`, baseVUs, warm, baseVUs, surge, vus, peak, vus, cool, baseVUs)
+	case "constant":
+		scenarioBlock = fmt.Sprintf(`    constant_load: {
+      executor: 'constant-vus',
+      vus: %d,
+      duration: %q,
+    },`, vus, durStr)
+	default:
+		return "", fmt.Errorf("unsupported profile %q (use constant|ramp|qps|spike)", spec.Profile)
+	}
+
+	urlJSON, _ := json.Marshal(targetURL)
+	methodJSON, _ := json.Marshal(method)
+	headersJSON, _ := json.Marshal(spec.Headers)
+	if len(spec.Headers) == 0 {
+		headersJSON = []byte("{}")
+	}
+	var bodyExpr string
+	if strings.TrimSpace(spec.Body) != "" {
+		bJSON, _ := json.Marshal(spec.Body)
+		bodyExpr = string(bJSON)
+	} else {
+		bodyExpr = "null"
+	}
+
+	sleepLine := ""
+	if thinkMs > 0 && profile != "qps" {
+		sleepLine = fmt.Sprintf("  sleep(%.3f);\n", float64(thinkMs)/1000.0)
+	}
+
+	script := fmt.Sprintf(`import http from 'k6/http';
+import { check, sleep } from 'k6';
+
+export const options = {
+  scenarios: {
+%s
+  },
+  thresholds: {
+    http_req_failed: ['rate<%.4f'],
+    http_req_duration: ['p(95)<%d'],
+  },
+};
+
+const TARGET_URL = %s;
+const METHOD = %s;
+const HEADERS = %s;
+const BODY = %s;
+
+export default function () {
+  const res = http.request(METHOD, TARGET_URL, BODY, { headers: HEADERS });
+  check(res, {
+    'status is %d': (r) => r.status === %d,
+  });
+%s}
+`, scenarioBlock, maxErr, p95Limit, string(urlJSON), string(methodJSON), string(headersJSON), bodyExpr, expectedStatus, expectedStatus, sleepLine)
+
+	return script, nil
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
